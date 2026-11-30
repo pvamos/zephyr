@@ -69,6 +69,11 @@ LOG_MODULE_REGISTER(video_ov5640, CONFIG_VIDEO_LOG_LEVEL);
 #define TIMING_X_INC   0x3814
 #define TIMING_Y_INC   0x3815
 
+#define AEC_PK_EXPOSURE  0x3500
+#define AWB_R_GAIN       0x3400
+#define AWB_G_GAIN       0x3402
+#define AWB_B_GAIN       0x3404
+#define AWB_MANUAL       0x3406
 #define AEC_PK_REAL_GAIN 0x350a
 #define AEC_PK_MANUAL    0x3503
 #define AEC_CTRL00_REG   0x3a00
@@ -175,6 +180,12 @@ enum ov5640_ctrl_idx {
 	/* Gain auto-cluster: these two controls must stay adjacent, in this order */
 	OV5640_CTRL_AUTO_GAIN,
 	OV5640_CTRL_GAIN,
+	/* Exposure and white balance auto-clusters must also stay adjacent. */
+	OV5640_CTRL_AUTO_EXPOSURE,
+	OV5640_CTRL_EXPOSURE,
+	OV5640_CTRL_AUTO_WB,
+	OV5640_CTRL_RED_BALANCE,
+	OV5640_CTRL_BLUE_BALANCE,
 	OV5640_CTRL_BRIGHTNESS,
 	OV5640_CTRL_CONTRAST,
 	OV5640_CTRL_HUE,
@@ -1251,6 +1262,85 @@ static int ov5640_set_ctrl_power_line_freq(const struct device *dev, int value)
 	return video_modify_cci_reg(&cfg->i2c, OV5640_REG8(HZ5060_CTRL01_REG), BIT(7), BIT(7));
 }
 
+/* VIDEO_CID_EXPOSURE is in sensor lines, not 100-us units. */
+static int ov5640_set_ctrl_exposure(const struct device *dev)
+{
+	const struct ov5640_config *cfg = dev->config;
+	struct ov5640_data *data = dev->data;
+	struct video_ctrl *ctrls = data->ctrls;
+	uint32_t vts, exposure;
+	int ret;
+
+	if (ctrls[OV5640_CTRL_AUTO_EXPOSURE].val == VIDEO_EXPOSURE_AUTO) {
+		return video_modify_cci_reg(&cfg->i2c, OV5640_REG8(AEC_PK_MANUAL), BIT(0), 0);
+	}
+
+	ret = video_read_cci_reg(&cfg->i2c, OV5640_REG16(TIMING_VTS), &vts);
+	if (ret) {
+		return ret;
+	}
+	if (vts <= 4 || ctrls[OV5640_CTRL_EXPOSURE].val > (int32_t)vts - 4) {
+		return -ERANGE;
+	}
+
+	exposure = (uint32_t)ctrls[OV5640_CTRL_EXPOSURE].val << 4;
+	ret = video_modify_cci_reg(&cfg->i2c, OV5640_REG8(AEC_PK_MANUAL), BIT(0), BIT(0));
+	if (ret) {
+		return ret;
+	}
+	ret = video_modify_cci_reg(&cfg->i2c, OV5640_REG8(AEC_PK_EXPOSURE), 0x0f,
+				   exposure >> 16);
+	if (ret) {
+		return ret;
+	}
+	return video_write_cci_reg(&cfg->i2c, OV5640_REG16(AEC_PK_EXPOSURE + 1),
+				   exposure & 0xffff);
+}
+
+static int ov5640_set_wb_gain(const struct ov5640_config *cfg, uint16_t reg, uint32_t gain)
+{
+	int ret;
+
+	ret = video_modify_cci_reg(&cfg->i2c, OV5640_REG8(reg), 0x0f, gain >> 8);
+	if (ret) {
+		return ret;
+	}
+	return video_write_cci_reg(&cfg->i2c, OV5640_REG8(reg + 1), gain & 0xff);
+}
+
+static int ov5640_set_ctrl_wb(const struct device *dev)
+{
+	const struct ov5640_config *cfg = dev->config;
+	struct ov5640_data *data = dev->data;
+	struct video_ctrl *ctrls = data->ctrls;
+	int ret;
+
+	ret = video_modify_cci_reg(&cfg->i2c, OV5640_REG8(ISP_CTRL01_REG), BIT(0), BIT(0));
+	if (ret) {
+		return ret;
+	}
+	ret = video_modify_cci_reg(&cfg->i2c, OV5640_REG8(AWB_CTRL22_REG), BIT(5), 0);
+	if (ret) {
+		return ret;
+	}
+	ret = video_modify_cci_reg(&cfg->i2c, OV5640_REG8(AWB_MANUAL), BIT(0),
+				   ctrls[OV5640_CTRL_AUTO_WB].val ? 0 : BIT(0));
+	if (ret || ctrls[OV5640_CTRL_AUTO_WB].val) {
+		return ret;
+	}
+
+	/* Q10 ratios, with green fixed at unity in manual mode. */
+	ret = ov5640_set_wb_gain(cfg, AWB_R_GAIN, ctrls[OV5640_CTRL_RED_BALANCE].val);
+	if (ret) {
+		return ret;
+	}
+	ret = ov5640_set_wb_gain(cfg, AWB_G_GAIN, 1024);
+	if (ret) {
+		return ret;
+	}
+	return ov5640_set_wb_gain(cfg, AWB_B_GAIN, ctrls[OV5640_CTRL_BLUE_BALANCE].val);
+}
+
 static int ov5640_set_ctrl(const struct device *dev, uint32_t id)
 {
 	struct ov5640_data *drv_data = dev->data;
@@ -1269,6 +1359,10 @@ static int ov5640_set_ctrl(const struct device *dev, uint32_t id)
 		return ov5640_set_ctrl_contrast(dev, ctrls[OV5640_CTRL_CONTRAST].val);
 	case VIDEO_CID_AUTOGAIN:
 		return ov5640_set_ctrl_gain(dev);
+	case VIDEO_CID_EXPOSURE_AUTO:
+		return ov5640_set_ctrl_exposure(dev);
+	case VIDEO_CID_AUTO_WHITE_BALANCE:
+		return ov5640_set_ctrl_wb(dev);
 	case VIDEO_CID_HFLIP:
 		return ov5640_set_ctrl_hflip(dev, ctrls[OV5640_CTRL_HFLIP].val);
 	case VIDEO_CID_VFLIP:
@@ -1299,6 +1393,58 @@ static int ov5640_get_gain(const struct device *dev)
 	return (int)(gain & 0x3ff);
 }
 
+static int ov5640_get_exposure(const struct device *dev)
+{
+	const struct ov5640_config *cfg = dev->config;
+	uint32_t exposure, vts;
+	int ret;
+
+	ret = video_read_cci_reg(&cfg->i2c, AEC_PK_EXPOSURE | VIDEO_REG_ADDR16_DATA24_BE,
+				 &exposure);
+	if (ret) {
+		return ret;
+	}
+	ret = video_read_cci_reg(&cfg->i2c, OV5640_REG16(TIMING_VTS), &vts);
+	if (ret) {
+		return ret;
+	}
+	if (vts <= 4) {
+		return -ERANGE;
+	}
+	/* Keep the auto-to-manual snapshot within the writable range. */
+	return CLAMP((exposure & 0xfffff) >> 4, 1U, vts - 4);
+}
+
+static int ov5640_get_wb(const struct device *dev)
+{
+	const struct ov5640_config *cfg = dev->config;
+	struct ov5640_data *data = dev->data;
+	uint32_t red, green, blue;
+	int ret;
+
+	ret = video_read_cci_reg(&cfg->i2c, OV5640_REG16(AWB_R_GAIN), &red);
+	if (ret) {
+		return ret;
+	}
+	ret = video_read_cci_reg(&cfg->i2c, OV5640_REG16(AWB_G_GAIN), &green);
+	if (ret) {
+		return ret;
+	}
+	ret = video_read_cci_reg(&cfg->i2c, OV5640_REG16(AWB_B_GAIN), &blue);
+	if (ret) {
+		return ret;
+	}
+	green &= 0xfff;
+	if (!green) {
+		return -EIO;
+	}
+	data->ctrls[OV5640_CTRL_RED_BALANCE].val =
+		CLAMP(DIV_ROUND_CLOSEST((red & 0xfff) * 1024U, green), 1U, 4095U);
+	data->ctrls[OV5640_CTRL_BLUE_BALANCE].val =
+		CLAMP(DIV_ROUND_CLOSEST((blue & 0xfff) * 1024U, green), 1U, 4095U);
+	return 0;
+}
+
 static int ov5640_get_volatile_ctrl(const struct device *dev, uint32_t id)
 {
 	int val;
@@ -1313,6 +1459,15 @@ static int ov5640_get_volatile_ctrl(const struct device *dev, uint32_t id)
 		}
 		ctrls[OV5640_CTRL_GAIN].val = val;
 		break;
+	case VIDEO_CID_EXPOSURE_AUTO:
+		val = ov5640_get_exposure(dev);
+		if (val < 0) {
+			return val;
+		}
+		ctrls[OV5640_CTRL_EXPOSURE].val = val;
+		break;
+	case VIDEO_CID_AUTO_WHITE_BALANCE:
+		return ov5640_get_wb(dev);
 	}
 
 	return 0;
@@ -1398,7 +1553,16 @@ static int ov5640_init_controls(const struct device *dev)
 		return ret;
 	}
 
-	return video_auto_cluster_ctrl(&ctrls[OV5640_CTRL_AUTO_GAIN], 2, 0, true);
+	ret = video_auto_cluster_ctrl(&ctrls[OV5640_CTRL_AUTO_GAIN], 2, 0, true);
+	if (ret) {
+		return ret;
+	}
+	ret = video_auto_cluster_ctrl(&ctrls[OV5640_CTRL_AUTO_EXPOSURE], 2,
+				      VIDEO_EXPOSURE_MANUAL, true);
+	if (ret) {
+		return ret;
+	}
+	return video_auto_cluster_ctrl(&ctrls[OV5640_CTRL_AUTO_WB], 3, 0, true);
 }
 
 static int ov5640_init(const struct device *dev)
@@ -1600,6 +1764,17 @@ static int ov5640_init(const struct device *dev)
 				.range = {.def = 1}},                                              \
 			[OV5640_CTRL_GAIN] = {.id = VIDEO_CID_ANALOGUE_GAIN,                       \
 				.range = {.max = 1023}},                                           \
+			[OV5640_CTRL_AUTO_EXPOSURE] = {.id = VIDEO_CID_EXPOSURE_AUTO, \
+				.range = {.max = VIDEO_EXPOSURE_MANUAL, \
+					  .def = VIDEO_EXPOSURE_AUTO}}, \
+			[OV5640_CTRL_EXPOSURE] = {.id = VIDEO_CID_EXPOSURE, \
+				.range = {.min = 1, .max = 65531, .def = 160}}, \
+			[OV5640_CTRL_AUTO_WB] = {.id = VIDEO_CID_AUTO_WHITE_BALANCE, \
+				.range = {.def = 1}}, \
+			[OV5640_CTRL_RED_BALANCE] = {.id = VIDEO_CID_RED_BALANCE, \
+				.range = {.min = 1, .max = 4095, .def = 1024}}, \
+			[OV5640_CTRL_BLUE_BALANCE] = {.id = VIDEO_CID_BLUE_BALANCE, \
+				.range = {.min = 1, .max = 4095, .def = 1024}}, \
 			[OV5640_CTRL_BRIGHTNESS] = {.id = VIDEO_CID_BRIGHTNESS,                    \
 				.range = {.min = -15, .max = 15}},                                 \
 			[OV5640_CTRL_CONTRAST] = {.id = VIDEO_CID_CONTRAST, .range = {.max = 255}},\
