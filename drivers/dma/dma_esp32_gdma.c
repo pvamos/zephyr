@@ -578,6 +578,26 @@ static void IRAM_ATTR dma_esp32_isr_handle_rx(const struct device *dev,
 	rx->readers++;
 	cb = rx->cb;
 	user_data = rx->user_data;
+
+#if defined(CONFIG_SOC_SERIES_ESP32S3)
+	/*
+	 * Descriptor exhaustion may coincide with RX_DONE. A successful
+	 * EOF with DESC_EMPTY alone can be a legitimate exact-size frame.
+	 */
+	if (rx->periph_id == SOC_GDMA_TRIG_PERIPH_CAM0 &&
+	    ((intr_status & (GDMA_LL_EVENT_RX_DESC_ERROR | GDMA_LL_EVENT_RX_ERR_EOF)) ||
+	     ((intr_status & GDMA_LL_EVENT_RX_DESC_EMPTY) &&
+	      !(intr_status & GDMA_LL_EVENT_RX_SUC_EOF)))) {
+		status = (intr_status & (GDMA_LL_EVENT_RX_DESC_ERROR |
+					 GDMA_LL_EVENT_RX_ERR_EOF)) ? -EIO : -ENOSPC;
+		pm_unlock = true;
+
+		/* Avoid repeated terminal interrupts until stop/rearm. */
+		gdma_hal_enable_intr(&data->hal, rx->channel_id,
+				     GDMA_CHANNEL_DIRECTION_RX, GDMA_LL_RX_EVENT_MASK, false);
+		goto notify_locked;
+	}
+#endif
 	k_spin_unlock(&data->lock, key);
 
 	if (intr_status & GDMA_LL_EVENT_RX_SUC_EOF) {
@@ -598,6 +618,9 @@ static void IRAM_ATTR dma_esp32_isr_handle_rx(const struct device *dev,
 	}
 
 	key = k_spin_lock(&data->lock);
+#if defined(CONFIG_SOC_SERIES_ESP32S3)
+notify_locked:
+#endif
 	rx->readers--;
 #if CONFIG_PM
 	if (pm_unlock) {
@@ -1259,9 +1282,18 @@ static int dma_esp32_start(const struct device *dev, uint32_t channel)
 		dma_channel_tx->running = true;
 	} else {
 		if (dma_channel->dir == DMA_RX) {
+			uint32_t events = GDMA_LL_EVENT_RX_SUC_EOF | GDMA_LL_EVENT_RX_DONE;
+
+#if defined(CONFIG_SOC_SERIES_ESP32S3)
+			if (dma_channel->periph_id == SOC_GDMA_TRIG_PERIPH_CAM0) {
+				events |= GDMA_LL_EVENT_RX_DESC_EMPTY |
+					  GDMA_LL_EVENT_RX_DESC_ERROR |
+					  GDMA_LL_EVENT_RX_ERR_EOF;
+			}
+#endif
 			gdma_hal_enable_intr(
 				&data->hal, dma_channel->channel_id, GDMA_CHANNEL_DIRECTION_RX,
-				GDMA_LL_EVENT_RX_SUC_EOF | GDMA_LL_EVENT_RX_DONE, true);
+				events, true);
 			gdma_hal_start_with_desc(&data->hal, dma_channel->channel_id,
 						 GDMA_CHANNEL_DIRECTION_RX,
 						 (intptr_t)dma_channel->desc_list);
