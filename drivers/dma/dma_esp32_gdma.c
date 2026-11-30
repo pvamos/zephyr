@@ -1552,6 +1552,7 @@ static int dma_esp32_reload(const struct device *dev, uint32_t channel, uint32_t
 	uint32_t buf;
 	uint8_t direction;
 	int periph_id;
+	uint32_t max_block_size = DMA_DESCRIPTOR_BUFFER_MAX_SIZE_4B_ALIGNED;
 
 	if (channel >= config->dma_channel_max) {
 		LOG_ERR("Unsupported channel");
@@ -1590,8 +1591,23 @@ retry:
 		goto retry;
 	}
 
-	if (size > ARRAY_SIZE(dma_channel->desc_list) *
-		   DMA_DESCRIPTOR_BUFFER_MAX_SIZE_4B_ALIGNED) {
+#if defined(CONFIG_SOC_SERIES_ESP32S3) && defined(CONFIG_SOC_FAMILY_ESPRESSIF_SPIRAM)
+	/*
+	 * Match the LCD_CAM initial RX chain for 64-byte PSRAM bursts.
+	 * Every descriptor boundary must retain the burst alignment.
+	 */
+	if (dma_channel->dir == DMA_RX &&
+	    dma_channel->periph_id == SOC_GDMA_TRIG_PERIPH_CAM0 &&
+	    esp_ptr_dma_ext_capable((void *)dst) &&
+	    dma_channel->burst_length == 64) {
+		if ((dst | size) & 63U) {
+			k_spin_unlock(&data->lock, key);
+			return -EINVAL;
+		}
+		max_block_size = ROUND_DOWN(DMA_DESCRIPTOR_BUFFER_MAX_SIZE_4B_ALIGNED, 64U);
+	}
+#endif
+	if (size > ARRAY_SIZE(dma_channel->desc_list) * max_block_size) {
 		k_spin_unlock(&data->lock, key);
 		LOG_ERR("Not enough DMA descriptors. Increase CONFIG_DMA_ESP32_MAX_DESCRIPTOR_NUM");
 		return -EINVAL;
@@ -1625,9 +1641,9 @@ retry:
 
 	for (int i = 0; i < ARRAY_SIZE(dma_channel->desc_list); ++i) {
 		memset(desc_iter, 0, sizeof(esp_dma_desc_t));
-		desc_iter->buffer = (void *)(buf + DMA_DESCRIPTOR_BUFFER_MAX_SIZE_4B_ALIGNED * i);
+		desc_iter->buffer = (void *)(buf + max_block_size * i);
 		desc_iter->dw0.owner = DMA_DESCRIPTOR_BUFFER_OWNER_DMA;
-		if (size <= DMA_DESCRIPTOR_BUFFER_MAX_SIZE_4B_ALIGNED) {
+		if (size <= max_block_size) {
 			desc_iter->dw0.size = size;
 			if (dma_channel->dir == DMA_TX) {
 				desc_iter->dw0.length = size;
@@ -1636,11 +1652,11 @@ retry:
 			desc_iter->next = NULL;
 			break;
 		}
-		desc_iter->dw0.size = DMA_DESCRIPTOR_BUFFER_MAX_SIZE_4B_ALIGNED;
+		desc_iter->dw0.size = max_block_size;
 		if (dma_channel->dir == DMA_TX) {
-			desc_iter->dw0.length = DMA_DESCRIPTOR_BUFFER_MAX_SIZE_4B_ALIGNED;
+			desc_iter->dw0.length = max_block_size;
 		}
-		size -= DMA_DESCRIPTOR_BUFFER_MAX_SIZE_4B_ALIGNED;
+		size -= max_block_size;
 		desc_iter->next = desc_iter + 1;
 		desc_iter += 1;
 	}
