@@ -184,6 +184,8 @@ enum ov5640_ctrl_idx {
 	OV5640_CTRL_LIGHT_FREQ,
 	OV5640_CTRL_TEST_PATTERN,
 	OV5640_CTRL_PIXEL_RATE,
+	/* DVP-only control, keep last for CSI-2 registration. */
+	OV5640_CTRL_JPEG_QUALITY,
 	OV5640_CTRL_COUNT,
 };
 
@@ -540,6 +542,31 @@ static const struct video_reg16 vga_res_params[] = {
 	{TIMING_X_INC, 49}, {TIMING_Y_INC, 49},
 };
 
+/*
+ * Full-sensor non-binned DVP timing for 2592x1944 JPEG.
+ * Geometry follows the OV5640 DVP timing in the Linux driver.
+ */
+static const struct video_reg16 jpeg_5mp_res_params[] = {
+	OV5640_REG16_DATA16_BE(TIMING_HS, 0),
+	OV5640_REG16_DATA16_BE(TIMING_VS, 0),
+	OV5640_REG16_DATA16_BE(TIMING_HW, 2623),
+	OV5640_REG16_DATA16_BE(TIMING_VH, 1951),
+	OV5640_REG16_DATA16_BE(TIMING_DVPHO, 2592),
+	OV5640_REG16_DATA16_BE(TIMING_DVPVO, 1944),
+	OV5640_REG16_DATA16_BE(TIMING_HTS, 2844),
+	OV5640_REG16_DATA16_BE(TIMING_VTS, 1968),
+	OV5640_REG16_DATA16_BE(TIMING_HOFFSET, 16),
+	OV5640_REG16_DATA16_BE(TIMING_VOFFSET, 4),
+	{TIMING_X_INC, 0x11}, {TIMING_Y_INC, 0x11},
+	{TIMING_TC_REG20_REG, 0x40}, {TIMING_TC_REG21_REG, 0x06},
+	{0x4514, 0xbb}, {0x4520, 0x10},
+	{ISP_CTRL01_REG, 0x83},
+};
+
+static const struct ov5640_frmrate_config dvp_jpeg_frmrate_params[] = {
+	{15, 0x41, 0x60, 24000000}, {30, 0x41, 0x60, 24000000},
+	{60, 0x41, 0x60, 24000000}};
+
 static const struct video_reg16 hd_res_params[] = {
 	OV5640_REG16_DATA16_BE(TIMING_HS, 0),
 	OV5640_REG16_DATA16_BE(TIMING_VS, 250),
@@ -637,6 +664,15 @@ static const struct ov5640_mode_config dvp_modes[] = {
 		.frmrate_config = dvp_frmrate_params,
 		.max_frmrate = OV5640_30_FPS,
 		.def_frmrate = OV5640_30_FPS,
+	},
+	{
+		.width = 2592,
+		.height = 1944,
+		.array_size_res_params = ARRAY_SIZE(jpeg_5mp_res_params),
+		.res_params = jpeg_5mp_res_params,
+		.frmrate_config = dvp_jpeg_frmrate_params,
+		.max_frmrate = OV5640_15_FPS,
+		.def_frmrate = OV5640_15_FPS,
 	}};
 
 #define OV5640_VIDEO_FORMAT_CAP(width, height, format)                                             \
@@ -661,6 +697,7 @@ static const struct video_format_cap dvp_fmts[] = {
 	OV5640_VIDEO_FORMAT_CAP(160, 120, VIDEO_PIX_FMT_RGB565),
 	OV5640_VIDEO_FORMAT_CAP(320, 240, VIDEO_PIX_FMT_RGB565),
 	OV5640_VIDEO_FORMAT_CAP(480, 272, VIDEO_PIX_FMT_RGB565),
+	OV5640_VIDEO_FORMAT_CAP(2592, 1944, VIDEO_PIX_FMT_JPEG),
 	{0}};
 
 static inline bool ov5640_is_dvp(const struct device *dev)
@@ -749,11 +786,115 @@ static int ov5640_set_frmival(const struct device *dev, struct video_frmival *fr
 	return 0;
 }
 
+/*
+ * The public quality factor increases with quality; the sensor's
+ * six-bit quantization scale increases with compression.
+ */
+static int ov5640_set_jpeg_quality(const struct device *dev, int quality)
+{
+	const struct ov5640_config *cfg = dev->config;
+	uint8_t qs = DIV_ROUND_CLOSEST((100 - quality) * 63, 99);
+
+	return video_write_cci_reg(&cfg->i2c, OV5640_REG8(0x4407), qs);
+}
+
+/* Full-sensor non-binned DVP readout orientation. */
+static int ov5640_set_jpeg_orientation(const struct device *dev)
+{
+	const struct ov5640_config *cfg = dev->config;
+	uint32_t reg20, reg21;
+	int ret;
+
+	ret = video_read_cci_reg(&cfg->i2c, OV5640_REG8(TIMING_TC_REG20_REG), &reg20);
+	if (ret) {
+		return ret;
+	}
+	ret = video_read_cci_reg(&cfg->i2c, OV5640_REG8(TIMING_TC_REG21_REG), &reg21);
+	if (ret) {
+		return ret;
+	}
+
+	/*
+	 * HFLIP is relative to the default mirrored readout.
+	 * Non-binned mapping follows OV5640 set_image_options() in
+	 * Espressif esp32-camera.
+	 */
+	return video_write_cci_reg(&cfg->i2c, OV5640_REG8(0x4514),
+				   (reg20 & BIT(1)) ? 0x00 :
+				   ((reg21 & BIT(1)) ? 0xbb : 0x88));
+}
+
+static int ov5640_set_fmt_jpeg(const struct device *dev)
+{
+	const struct ov5640_config *cfg = dev->config;
+	struct ov5640_data *drv_data = dev->data;
+	static const struct video_reg16 jpeg_params[] = {
+		{0x501f, 0x00}, {0x4300, 0x30},
+		{SYS_RESET02_REG, 0x00}, {SYS_CLK_ENABLE02_REG, 0xff},
+		{0x471c, 0x50}, {0x4713, 0x02},
+		/* Conservative DVP JPEG pixel-clock divider. */
+		{0x3824, 0x08}, {0x460c, 0x22},
+	};
+	int ret;
+
+	ret = video_write_cci_multiregs16(&cfg->i2c, jpeg_params, ARRAY_SIZE(jpeg_params));
+	if (ret) {
+		return ret;
+	}
+	ret = video_modify_cci_reg(&cfg->i2c, OV5640_REG8(TIMING_TC_REG21_REG),
+				   BIT(5), BIT(5));
+	if (ret) {
+		return ret;
+	}
+	ret = ov5640_set_jpeg_quality(dev, drv_data->ctrls[OV5640_CTRL_JPEG_QUALITY].val);
+	if (ret) {
+		return ret;
+	}
+	ret = video_modify_cci_reg(&cfg->i2c, OV5640_REG8(TIMING_TC_REG21_REG),
+				   BIT(2) | BIT(1),
+				   drv_data->ctrls[OV5640_CTRL_HFLIP].val ? 0 : BIT(2) | BIT(1));
+	if (ret) {
+		return ret;
+	}
+	ret = video_modify_cci_reg(&cfg->i2c, OV5640_REG8(TIMING_TC_REG20_REG),
+				   BIT(2) | BIT(1),
+				   drv_data->ctrls[OV5640_CTRL_VFLIP].val ? BIT(2) | BIT(1) : 0);
+	if (ret) {
+		return ret;
+	}
+
+	return ov5640_set_jpeg_orientation(dev);
+}
+
+static int ov5640_restore_dvp_rgb(const struct device *dev)
+{
+	const struct ov5640_config *cfg = dev->config;
+	struct ov5640_data *data = dev->data;
+	const struct video_reg16 rgb_params[] = {
+		{SYS_RESET02_REG, 0x1c}, {SYS_CLK_ENABLE02_REG, 0xc3},
+		{0x471c, 0x50}, {0x4713, 0x04},
+		{TIMING_TC_REG20_REG,
+		 data->ctrls[OV5640_CTRL_VFLIP].val ? 0x47 : 0x41},
+		{TIMING_TC_REG21_REG,
+		 data->ctrls[OV5640_CTRL_HFLIP].val ? 0x01 : 0x07},
+		{0x4514, 0x00}, {0x4520, 0x00},
+	};
+	int ret;
+
+	ret = video_write_cci_multiregs16(&cfg->i2c, rgb_params, ARRAY_SIZE(rgb_params));
+	if (ret) {
+		return ret;
+	}
+
+	return video_modify_cci_reg(&cfg->i2c, OV5640_REG8(ISP_CTRL01_REG), BIT(5), BIT(5));
+}
+
 static int ov5640_set_fmt(const struct device *dev, struct video_format *fmt)
 {
 	struct ov5640_data *drv_data = dev->data;
 	const struct ov5640_config *cfg = dev->config;
 	int ret, i;
+	bool was_jpeg = drv_data->fmt.pixelformat == VIDEO_PIX_FMT_JPEG;
 	struct video_frmival def_frmival;
 	const struct video_format_cap *fmts;
 	const struct ov5640_mode_config *modes;
@@ -788,8 +929,6 @@ static int ov5640_set_fmt(const struct device *dev, struct video_format *fmt)
 	if (!memcmp(&drv_data->fmt, fmt, sizeof(drv_data->fmt))) {
 		return 0;
 	}
-
-	drv_data->fmt = *fmt;
 
 	/* Set resolution */
 	for (i = 0; i < array_size_modes; i++) {
@@ -860,7 +999,21 @@ static int ov5640_set_fmt(const struct device *dev, struct video_format *fmt)
 	def_frmival.denominator = drv_data->cur_mode->def_frmrate;
 	def_frmival.numerator = 1;
 
-	return ov5640_set_frmival(dev, &def_frmival);
+	ret = ov5640_set_frmival(dev, &def_frmival);
+	if (ret) {
+		return ret;
+	}
+	if (fmt->pixelformat == VIDEO_PIX_FMT_JPEG) {
+		ret = ov5640_set_fmt_jpeg(dev);
+	} else if (was_jpeg && ov5640_is_dvp(dev)) {
+		ret = ov5640_restore_dvp_rgb(dev);
+	}
+	if (ret) {
+		return ret;
+	}
+
+	drv_data->fmt = *fmt;
+	return 0;
 }
 
 static int ov5640_get_fmt(const struct device *dev, struct video_format *fmt)
@@ -1046,17 +1199,29 @@ static int ov5640_set_ctrl_gain(const struct device *dev)
 static int ov5640_set_ctrl_hflip(const struct device *dev, int value)
 {
 	const struct ov5640_config *cfg = dev->config;
+	struct ov5640_data *data = dev->data;
+	int ret;
 
-	return video_modify_cci_reg(&cfg->i2c, OV5640_REG8(TIMING_TC_REG21_REG), BIT(2) | BIT(1),
-				    value ? 0 : BIT(2) | BIT(1));
+	ret = video_modify_cci_reg(&cfg->i2c, OV5640_REG8(TIMING_TC_REG21_REG), BIT(2) | BIT(1),
+				   value ? 0 : BIT(2) | BIT(1));
+	if (!ret && data->fmt.pixelformat == VIDEO_PIX_FMT_JPEG) {
+		ret = ov5640_set_jpeg_orientation(dev);
+	}
+	return ret;
 }
 
 static int ov5640_set_ctrl_vflip(const struct device *dev, int value)
 {
 	const struct ov5640_config *cfg = dev->config;
+	struct ov5640_data *data = dev->data;
+	int ret;
 
-	return video_modify_cci_reg(&cfg->i2c, OV5640_REG8(TIMING_TC_REG20_REG), BIT(2) | BIT(1),
-				    value ? BIT(2) | BIT(1) : 0);
+	ret = video_modify_cci_reg(&cfg->i2c, OV5640_REG8(TIMING_TC_REG20_REG), BIT(2) | BIT(1),
+				   value ? BIT(2) | BIT(1) : 0);
+	if (!ret && data->fmt.pixelformat == VIDEO_PIX_FMT_JPEG) {
+		ret = ov5640_set_jpeg_orientation(dev);
+	}
+	return ret;
 }
 
 static int ov5640_set_ctrl_power_line_freq(const struct device *dev, int value)
@@ -1110,6 +1275,11 @@ static int ov5640_set_ctrl(const struct device *dev, uint32_t id)
 		return ov5640_set_ctrl_vflip(dev, ctrls[OV5640_CTRL_VFLIP].val);
 	case VIDEO_CID_POWER_LINE_FREQUENCY:
 		return ov5640_set_ctrl_power_line_freq(dev, ctrls[OV5640_CTRL_LIGHT_FREQ].val);
+	case VIDEO_CID_JPEG_COMPRESSION_QUALITY:
+		if (drv_data->fmt.pixelformat == VIDEO_PIX_FMT_JPEG) {
+			return ov5640_set_jpeg_quality(dev, ctrls[OV5640_CTRL_JPEG_QUALITY].val);
+		}
+		return 0;
 	default:
 		return -ENOTSUP;
 	}
@@ -1180,7 +1350,11 @@ static int ov5640_enum_frmival(const struct device *dev, struct video_frmival_en
 	}
 
 	if (i == array_size_modes || fie->index >= ARRAY_SIZE(ov5640_frame_rates) ||
-	    ov5640_frame_rates[fie->index] > modes[i].max_frmrate) {
+	    ov5640_frame_rates[fie->index] > modes[i].max_frmrate ||
+	    (ov5640_is_dvp(dev) && modes[i].width == 2592 &&
+	     fie->format->pixelformat != VIDEO_PIX_FMT_JPEG) ||
+	    (fie->format->pixelformat == VIDEO_PIX_FMT_JPEG &&
+	     (!ov5640_is_dvp(dev) || modes[i].width != 2592))) {
 		return -EINVAL;
 	}
 
@@ -1216,7 +1390,10 @@ static int ov5640_init_controls(const struct device *dev)
 		.def64 = csi2_hd_frmrate_params[1].pixelrate,
 	};
 
-	ret = video_register_ctrls(ctrls, ARRAY_SIZE(drv_data->ctrls), dev);
+	/* JPEG is supported only on the DVP interface. */
+	size_t count = ov5640_is_dvp(dev) ? OV5640_CTRL_COUNT : OV5640_CTRL_JPEG_QUALITY;
+
+	ret = video_register_ctrls(ctrls, count, dev);
 	if (ret < 0) {
 		return ret;
 	}
@@ -1436,6 +1613,8 @@ static int ov5640_init(const struct device *dev)
 			[OV5640_CTRL_TEST_PATTERN] = {.id = VIDEO_CID_TEST_PATTERN,                \
 				.menu = test_pattern_menu},                                        \
 			[OV5640_CTRL_PIXEL_RATE] = {.id = VIDEO_CID_PIXEL_RATE},                   \
+			[OV5640_CTRL_JPEG_QUALITY] = {.id = VIDEO_CID_JPEG_COMPRESSION_QUALITY,   \
+				.range = {.min = 1, .max = 100, .def = 81}},                      \
 		},                                                                                 \
 	};                                                                                         \
                                                                                                    \
