@@ -9,6 +9,11 @@
 
 #include <hal/gdma_channel.h>
 #include <esp_memory_utils.h>
+#if defined(CONFIG_SOC_SERIES_ESP32S3)
+#include <soc/gpio_reg.h>
+#include <soc/gpio_struct.h>
+#include <soc/gpio_sig_map.h>
+#endif
 #include <zephyr/device.h>
 #include <zephyr/drivers/clock_control/esp32_clock_control.h>
 #include <zephyr/drivers/dma.h>
@@ -171,6 +176,18 @@ static int video_esp32_set_stream(const struct device *dev, bool enable, enum vi
 	}
 
 	LOG_DBG("Start streaming");
+
+#if defined(CONFIG_SOC_SERIES_ESP32S3)
+	/*
+	 * Apply the requested VSYNC inversion in the GPIO matrix instead
+	 * of LCD_CAM to preserve frame-boundary detection. Keep the
+	 * input routing selected by pinctrl.
+	 */
+	if (cfg->invert_vsync) {
+		GPIO.func_in_sel_cfg[CAM_V_SYNC_IDX].val |= GPIO_FUNC0_IN_INV_SEL_M;
+		cam_ll_enable_invert_vsync(data->hal.hw, false);
+	}
+#endif
 
 	error = dma_get_status(cfg->dma_dev, cfg->rx_dma_channel, &dma_status);
 	if (error) {
