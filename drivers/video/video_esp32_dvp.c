@@ -24,7 +24,8 @@
 
 LOG_MODULE_REGISTER(video_esp32_lcd_cam, CONFIG_VIDEO_LOG_LEVEL);
 
-#define VIDEO_ESP32_DMA_BUFFER_MAX_SIZE 4095
+/* Match the GDMA descriptor limit and RX reload alignment. */
+#define VIDEO_ESP32_DMA_BUFFER_MAX_SIZE 4092
 #define VIDEO_ESP32_VSYNC_MASK          0x04
 
 #ifdef CONFIG_POLL
@@ -191,7 +192,7 @@ static int video_esp32_set_stream(const struct device *dev, bool enable, enum vi
 	for (int i = 0; i < CONFIG_DMA_ESP32_MAX_DESCRIPTOR_NUM; ++i) {
 		dma_block_iter->dest_address =
 			(uint32_t)data->active_vbuf->buffer + (i * VIDEO_ESP32_DMA_BUFFER_MAX_SIZE);
-		if (buffer_size < VIDEO_ESP32_DMA_BUFFER_MAX_SIZE) {
+		if (buffer_size <= VIDEO_ESP32_DMA_BUFFER_MAX_SIZE) {
 			dma_block_iter->block_size = buffer_size;
 			dma_block_iter->next_block = NULL;
 			dma_cfg.block_count = i + 1;
@@ -203,7 +204,7 @@ static int video_esp32_set_stream(const struct device *dev, bool enable, enum vi
 		buffer_size -= VIDEO_ESP32_DMA_BUFFER_MAX_SIZE;
 	}
 
-	if (dma_block_iter->next_block) {
+	if (dma_cfg.block_count == 0) {
 		LOG_ERR("Not enough descriptors available. Increase "
 			"CONFIG_DMA_ESP32_MAX_DESCRIPTOR_NUM");
 		return -ENOBUFS;
