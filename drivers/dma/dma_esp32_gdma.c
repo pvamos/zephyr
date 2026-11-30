@@ -149,6 +149,9 @@ struct dma_esp32_channel {
 	uint32_t burst_length;
 	dma_callback_t cb;
 	void *user_data;
+#if defined(CONFIG_SOC_SERIES_ESP32S3)
+	bool camera_eof_callback;
+#endif
 	union {
 		esp_dma_desc_t desc_list[CONFIG_DMA_ESP32_MAX_DESCRIPTOR_NUM];
 		uint8_t desc_lines[ROUND_UP(CONFIG_DMA_ESP32_MAX_DESCRIPTOR_NUM *
@@ -601,10 +604,20 @@ static void IRAM_ATTR dma_esp32_isr_handle_rx(const struct device *dev,
 		dma_esp32_pm_policy_state_lock_put(rx);
 	}
 #endif
+#if defined(CONFIG_SOC_SERIES_ESP32S3)
+	rx->camera_eof_callback = cb != NULL &&
+				  status == DMA_STATUS_COMPLETE &&
+				  rx->periph_id == SOC_GDMA_TRIG_PERIPH_CAM0;
+#endif
 	k_spin_unlock(&data->lock, key);
 
 	if (cb) {
 		cb(dev, user_data, rx->channel_id * 2, status);
+#if defined(CONFIG_SOC_SERIES_ESP32S3)
+		key = k_spin_lock(&data->lock);
+		rx->camera_eof_callback = false;
+		k_spin_unlock(&data->lock, key);
+#endif
 	}
 }
 
@@ -1340,6 +1353,50 @@ static int dma_esp32_stop(const struct device *dev, uint32_t channel)
 	return 0;
 }
 
+#if defined(CONFIG_SOC_SERIES_ESP32S3)
+/*
+ * During a CAM0 successful EOF callback, use the latched EOF
+ * descriptor and validate hardware writeback before rearming.
+ * The caller holds the controller lock.
+ */
+static int IRAM_ATTR dma_esp32_camera_eof_status(struct dma_esp32_data *data,
+						struct dma_esp32_channel *rx,
+						struct dma_status *status)
+{
+	uintptr_t address = (uintptr_t)dma_ll_rx_get_suc_eof_desc(data, rx->channel_id);
+	esp_dma_desc_t *eof = dma_esp32_get_desc(rx, address);
+	uint32_t total = 0;
+	size_t index;
+
+	if (eof == NULL) {
+		return -EIO;
+	}
+
+	index = eof - rx->desc_list;
+
+	for (size_t i = 0; i <= index; ++i) {
+		esp_dma_desc_t *desc = &rx->desc_list[i];
+		esp_dma_desc_t *nc = dma_esp32_desc_uncached(desc);
+		uint32_t size = nc->dw0.size;
+		uint32_t length = nc->dw0.length;
+
+		if (nc->dw0.owner == DMA_DESCRIPTOR_BUFFER_OWNER_DMA ||
+		    size == 0U || length > size) {
+			return -EIO;
+		}
+		if (i != index && (length != size || nc->next != desc + 1)) {
+			return -EIO;
+		}
+		total += length;
+	}
+
+	status->read_position = index;
+	status->total_copied = total;
+
+	return 0;
+}
+#endif /* CONFIG_SOC_SERIES_ESP32S3 */
+
 /* May run in interrupt context: no logging here. */
 static int IRAM_ATTR dma_esp32_get_status(const struct device *dev, uint32_t channel,
 					  struct dma_status *status)
@@ -1376,6 +1433,14 @@ static int IRAM_ATTR dma_esp32_get_status(const struct device *dev, uint32_t cha
 	}
 	/* Keep the snapshot locked so an RX callback can rearm after it. */
 	if (dma_channel->dir == DMA_RX) {
+#if defined(CONFIG_SOC_SERIES_ESP32S3)
+		if (dma_channel->camera_eof_callback) {
+			int ret = dma_esp32_camera_eof_status(data, dma_channel, status);
+
+			k_spin_unlock(&data->lock, key);
+			return ret;
+		}
+#endif
 		address = (uintptr_t)dma_ll_rx_get_prefetched_desc(data, dma_channel->channel_id);
 		desc = dma_esp32_get_desc(dma_channel, address);
 		if (address == 0U) {
