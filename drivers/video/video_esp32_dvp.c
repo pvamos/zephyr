@@ -21,6 +21,7 @@
 #include <zephyr/drivers/video.h>
 #include <zephyr/drivers/interrupt_controller/intc_esp32.h>
 #include <zephyr/kernel.h>
+#include <zephyr/sys/atomic.h>
 #include <hal/cam_hal.h>
 #include <hal/cam_ll.h>
 
@@ -70,6 +71,9 @@ struct video_esp32_data {
 	struct video_format video_format;
 	struct video_buffer *active_vbuf;
 	bool is_streaming;
+	atomic_t jpeg_rx_error;
+	/* Private FIFO item used to wake a blocked dequeuer on DMA failure. */
+	struct video_buffer jpeg_error_token;
 	struct k_fifo fifo_in;
 	struct k_fifo fifo_out;
 	struct dma_block_config dma_blocks[CONFIG_DMA_ESP32_MAX_DESCRIPTOR_NUM];
@@ -104,10 +108,24 @@ static int video_esp32_reload_dma(struct video_esp32_data *data)
 	return 0;
 }
 
+static void video_esp32_jpeg_fail(struct video_esp32_data *data, int error)
+{
+	if (atomic_cas(&data->jpeg_rx_error, 0, error)) {
+		cam_hal_stop_streaming(&data->hal);
+		/* Do not return the active buffer until DMA has stopped. */
+		k_fifo_put(&data->fifo_out, &data->jpeg_error_token);
+	}
+}
+
 void video_esp32_dma_rx_done(const struct device *dev, void *user_data, uint32_t channel,
 			     int status)
 {
 	struct video_esp32_data *data = user_data;
+	bool jpeg = data->video_format.pixelformat == VIDEO_PIX_FMT_JPEG;
+
+	if (jpeg && atomic_get(&data->jpeg_rx_error)) {
+		return;
+	}
 
 	if (status == DMA_STATUS_BLOCK) {
 		LOG_DBG("received block");
@@ -115,6 +133,9 @@ void video_esp32_dma_rx_done(const struct device *dev, void *user_data, uint32_t
 	}
 
 	if (status != DMA_STATUS_COMPLETE) {
+		if (jpeg) {
+			video_esp32_jpeg_fail(data, status == -ENOSPC ? -ENOSPC : -EIO);
+		}
 		VIDEO_ESP32_RAISE_OUT_SIG_IF_ENABLED(VIDEO_BUF_ERROR)
 		LOG_ERR("DMA error: %d", status);
 		return;
@@ -126,9 +147,34 @@ void video_esp32_dma_rx_done(const struct device *dev, void *user_data, uint32_t
 		return;
 	}
 
-	data->active_vbuf->timestamp = k_uptime_get_32();
+	/*
+	 * Stop the receiver before reloading variable-length JPEG frames.
+	 * Restart resets the camera FIFO and resynchronizes to VSYNC.
+	 */
+	if (jpeg) {
+		struct dma_status snapshot = {0};
+		size_t capacity = data->active_vbuf->bytesused;
+		int ret;
+
+		cam_hal_stop_streaming(&data->hal);
+		data->active_vbuf->timestamp = k_uptime_get_32();
+		ret = dma_get_status(dev, channel, &snapshot);
+		/* A full-capacity completion is ambiguous; reject it. */
+		data->active_vbuf->bytesused =
+			(!ret && snapshot.total_copied > 0 &&
+			 snapshot.total_copied < capacity) ? snapshot.total_copied : 0;
+	} else {
+		data->active_vbuf->timestamp = k_uptime_get_32();
+	}
+
+	bool invalid = jpeg && !data->active_vbuf->bytesused;
+
 	k_fifo_put(&data->fifo_out, data->active_vbuf);
-	VIDEO_ESP32_RAISE_OUT_SIG_IF_ENABLED(VIDEO_BUF_DONE)
+	if (invalid) {
+		VIDEO_ESP32_RAISE_OUT_SIG_IF_ENABLED(VIDEO_BUF_ERROR)
+	} else {
+		VIDEO_ESP32_RAISE_OUT_SIG_IF_ENABLED(VIDEO_BUF_DONE)
+	}
 	data->active_vbuf = k_fifo_get(&data->fifo_in, K_NO_WAIT);
 
 	if (data->active_vbuf == NULL) {
@@ -136,7 +182,14 @@ void video_esp32_dma_rx_done(const struct device *dev, void *user_data, uint32_t
 		VIDEO_ESP32_RAISE_OUT_SIG_IF_ENABLED(VIDEO_BUF_ERROR)
 		return;
 	}
-	video_esp32_reload_dma(data);
+	int ret = video_esp32_reload_dma(data);
+
+	if (!ret && jpeg) {
+		cam_hal_start_streaming(&data->hal);
+	} else if (ret && jpeg) {
+		video_esp32_jpeg_fail(data, ret == -ENOSPC ? -ENOSPC : -EIO);
+		VIDEO_ESP32_RAISE_OUT_SIG_IF_ENABLED(VIDEO_BUF_ERROR)
+	}
 }
 
 static int video_esp32_set_stream(const struct device *dev, bool enable, enum video_buf_type type)
@@ -177,6 +230,12 @@ static int video_esp32_set_stream(const struct device *dev, bool enable, enum vi
 
 	LOG_DBG("Start streaming");
 
+	if (data->video_format.pixelformat == VIDEO_PIX_FMT_JPEG) {
+		if (data->active_vbuf || !k_fifo_is_empty(&data->fifo_out)) {
+			return -EBUSY;
+		}
+		atomic_set(&data->jpeg_rx_error, 0);
+	}
 #if defined(CONFIG_SOC_SERIES_ESP32S3)
 	/*
 	 * Apply the requested VSYNC inversion in the GPIO matrix instead
@@ -308,6 +367,17 @@ static int video_esp32_set_fmt(const struct device *dev, struct video_format *fm
 	struct video_esp32_data *data = dev->data;
 	int ret;
 
+	if (fmt->pixelformat == VIDEO_PIX_FMT_JPEG &&
+	    !IS_ENABLED(CONFIG_SOC_SERIES_ESP32S3)) {
+		return -ENOTSUP;
+	}
+	if ((fmt->pixelformat == VIDEO_PIX_FMT_JPEG ||
+	     data->video_format.pixelformat == VIDEO_PIX_FMT_JPEG) &&
+	    (data->is_streaming || data->active_vbuf || !k_fifo_is_empty(&data->fifo_in) ||
+	     !k_fifo_is_empty(&data->fifo_out))) {
+		return -EBUSY;
+	}
+
 	ret = video_set_format(cfg->source_dev, fmt);
 	if (ret < 0) {
 		LOG_ERR("Failed to apply format to the source %s", cfg->source_dev->name);
@@ -329,12 +399,44 @@ static int video_esp32_enqueue(const struct device *dev, struct video_buffer *vb
 {
 	struct video_esp32_data *data = dev->data;
 
-	vbuf->bytesused = data->video_format.pitch * data->video_format.height;
+	if (data->video_format.pixelformat == VIDEO_PIX_FMT_JPEG) {
+		/* Compressed data has no fixed line stride. DMA is bounded by the buffer. */
+		if (!vbuf->buffer || !vbuf->size ||
+		    (((uintptr_t)vbuf->buffer | vbuf->size) & 63U)) {
+			return -EINVAL;
+		}
+		vbuf->bytesused = vbuf->size;
+	} else {
+		vbuf->bytesused = data->video_format.pitch * data->video_format.height;
+	}
 	vbuf->line_offset = 0;
 
 	k_fifo_put(&data->fifo_in, vbuf);
 
 	return 0;
+}
+
+/*
+ * OV5640 DVP JPEG has zero padding after EOI within the DMA receive
+ * length. Do not scan the unreceived part of the allocation, or depend
+ * on the application's sentinel initialization. This checks framing,
+ * not complete JPEG syntax or entropy data.
+ */
+static size_t video_esp32_jpeg_payload(const struct video_buffer *vbuf)
+{
+	const uint8_t *buf = vbuf->buffer;
+	size_t end = vbuf->bytesused;
+
+	if (end < 4 || end >= vbuf->size || buf[0] != 0xff || buf[1] != 0xd8) {
+		return 0;
+	}
+	while (end > 2 && buf[end - 1] == 0) {
+		--end;
+	}
+	if (end < 4 || buf[end - 2] != 0xff || buf[end - 1] != 0xd9) {
+		return 0;
+	}
+	return end;
 }
 
 static int video_esp32_dequeue(const struct device *dev, struct video_buffer **vbuf,
@@ -343,9 +445,18 @@ static int video_esp32_dequeue(const struct device *dev, struct video_buffer **v
 	struct video_esp32_data *data = dev->data;
 
 	*vbuf = k_fifo_get(&data->fifo_out, timeout);
+	if (*vbuf == &data->jpeg_error_token) {
+		*vbuf = NULL;
+		return atomic_get(&data->jpeg_rx_error);
+	}
 	LOG_DBG("Dequeue done, vbuf = %p", *vbuf);
 	if (*vbuf == NULL) {
 		return -EAGAIN;
+	}
+
+	if (data->video_format.pixelformat == VIDEO_PIX_FMT_JPEG) {
+		/* Incomplete frames are returned with no valid payload. */
+		(*vbuf)->bytesused = video_esp32_jpeg_payload(*vbuf);
 	}
 
 	return 0;
@@ -357,11 +468,20 @@ static int video_esp32_flush(const struct device *dev, bool cancel)
 	struct video_buffer *vbuf = NULL;
 
 	if (cancel) {
+		if (data->video_format.pixelformat == VIDEO_PIX_FMT_JPEG && data->is_streaming) {
+			return -EBUSY;
+		}
 		if (data->active_vbuf) {
+			if (data->video_format.pixelformat == VIDEO_PIX_FMT_JPEG) {
+				data->active_vbuf->bytesused = 0;
+			}
 			k_fifo_put(&data->fifo_out, data->active_vbuf);
 			data->active_vbuf = NULL;
 		}
 		while ((vbuf = k_fifo_get(&data->fifo_in, K_NO_WAIT)) != NULL) {
+			if (data->video_format.pixelformat == VIDEO_PIX_FMT_JPEG) {
+				vbuf->bytesused = 0;
+			}
 			k_fifo_put(&data->fifo_out, vbuf);
 #ifdef CONFIG_POLL
 			if (data->signal_out) {
