@@ -209,6 +209,7 @@ static int video_esp32_set_stream(const struct device *dev, bool enable, enum vi
 	struct dma_status dma_status = {0};
 	struct dma_config dma_cfg = {0};
 	struct dma_block_config *dma_block_iter = data->dma_blocks;
+	struct video_buffer *vbuf;
 	uint32_t buffer_size = 0;
 	uint32_t block_size = VIDEO_ESP32_DMA_BUFFER_MAX_SIZE;
 	int error = 0;
@@ -233,7 +234,7 @@ static int video_esp32_set_stream(const struct device *dev, bool enable, enum vi
 		return 0;
 	}
 
-	if (data->is_streaming) {
+	if (data->is_streaming || data->active_vbuf) {
 		LOG_ERR("Cannot start %s, busy", dev->name);
 		return -EBUSY;
 	}
@@ -241,7 +242,7 @@ static int video_esp32_set_stream(const struct device *dev, bool enable, enum vi
 	LOG_DBG("Start streaming");
 
 	if (data->video_format.pixelformat == VIDEO_PIX_FMT_JPEG) {
-		if (data->active_vbuf || !k_fifo_is_empty(&data->fifo_out)) {
+		if (!k_fifo_is_empty(&data->fifo_out)) {
 			return -EBUSY;
 		}
 		atomic_set(&data->jpeg_rx_error, 0);
@@ -279,7 +280,8 @@ static int video_esp32_set_stream(const struct device *dev, bool enable, enum vi
 #if defined(CONFIG_SOC_SERIES_ESP32S3) && defined(CONFIG_SOC_FAMILY_ESPRESSIF_SPIRAM)
 	if (esp_ptr_dma_ext_capable(data->active_vbuf->buffer)) {
 		if (((uintptr_t)data->active_vbuf->buffer | buffer_size) & 63U) {
-			return -EINVAL;
+			error = -EINVAL;
+			goto abort_buffer;
 		}
 		block_size = ROUND_DOWN(VIDEO_ESP32_DMA_BUFFER_MAX_SIZE, 64U);
 		dma_cfg.source_burst_length = 64;
@@ -305,7 +307,8 @@ static int video_esp32_set_stream(const struct device *dev, bool enable, enum vi
 	if (dma_cfg.block_count == 0) {
 		LOG_ERR("Not enough descriptors available. Increase "
 			"CONFIG_DMA_ESP32_MAX_DESCRIPTOR_NUM");
-		return -ENOBUFS;
+		error = -ENOBUFS;
+		goto abort_buffer;
 	}
 
 	dma_cfg.channel_direction = PERIPHERAL_TO_MEMORY;
@@ -318,7 +321,7 @@ static int video_esp32_set_stream(const struct device *dev, bool enable, enum vi
 	error = dma_config(cfg->dma_dev, cfg->rx_dma_channel, &dma_cfg);
 	if (error) {
 		LOG_ERR("Unable to configure DMA (%d)", error);
-		return error;
+		goto abort_buffer;
 	}
 
 	error = dma_start(cfg->dma_dev, cfg->rx_dma_channel);
@@ -337,6 +340,16 @@ static int video_esp32_set_stream(const struct device *dev, bool enable, enum vi
 	data->is_streaming = true;
 
 	return 0;
+
+abort_buffer:
+	/* DMA has not started: return the reserved buffer without a valid frame. */
+	vbuf = data->active_vbuf;
+	data->active_vbuf = NULL;
+	vbuf->bytesused = 0;
+	k_fifo_put(&data->fifo_out, vbuf);
+	VIDEO_ESP32_RAISE_OUT_SIG_IF_ENABLED(VIDEO_BUF_ABORTED)
+
+	return error;
 }
 
 static int video_esp32_get_caps(const struct device *dev, struct video_caps *caps)
