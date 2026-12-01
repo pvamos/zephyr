@@ -924,6 +924,42 @@ static int ov5640_restore_dvp_rgb(const struct device *dev)
 	return video_modify_cci_reg(&cfg->i2c, OV5640_REG8(ISP_CTRL01_REG), BIT(5), BIT(5));
 }
 
+static int ov5640_set_ctrl_exposure(const struct device *dev);
+
+static int ov5640_update_exposure_range(const struct device *dev)
+{
+	const struct ov5640_config *cfg = dev->config;
+	struct ov5640_data *data = dev->data;
+	struct video_ctrl *exposure = &data->ctrls[OV5640_CTRL_EXPOSURE];
+	uint32_t vts;
+	int32_t max;
+	int32_t old;
+	int ret;
+
+	ret = video_read_cci_reg(&cfg->i2c, OV5640_REG16(TIMING_VTS), &vts);
+	if (ret) {
+		return ret;
+	}
+	if (vts <= 4) {
+		return -ERANGE;
+	}
+
+	max = vts - 4;
+	if (data->ctrls[OV5640_CTRL_AUTO_EXPOSURE].val == VIDEO_EXPOSURE_MANUAL &&
+	    exposure->val > max) {
+		old = exposure->val;
+		exposure->val = max;
+		ret = ov5640_set_ctrl_exposure(dev);
+		if (ret) {
+			exposure->val = old;
+			return ret;
+		}
+	}
+
+	exposure->range.max = max;
+	return 0;
+}
+
 static int ov5640_set_fmt(const struct device *dev, struct video_format *fmt)
 {
 	struct ov5640_data *drv_data = dev->data;
@@ -1041,6 +1077,11 @@ static int ov5640_set_fmt(const struct device *dev, struct video_format *fmt)
 	} else if (was_jpeg && ov5640_is_dvp(dev)) {
 		ret = ov5640_restore_dvp_rgb(dev);
 	}
+	if (ret) {
+		return ret;
+	}
+
+	ret = ov5640_update_exposure_range(dev);
 	if (ret) {
 		return ret;
 	}
@@ -1418,7 +1459,8 @@ static int ov5640_get_gain(const struct device *dev)
 static int ov5640_get_exposure(const struct device *dev)
 {
 	const struct ov5640_config *cfg = dev->config;
-	uint32_t exposure, vts;
+	const struct ov5640_data *data = dev->data;
+	uint32_t exposure, vts, max;
 	int ret;
 
 	ret = video_read_cci_reg(&cfg->i2c, AEC_PK_EXPOSURE | VIDEO_REG_ADDR16_DATA24_BE,
@@ -1434,7 +1476,9 @@ static int ov5640_get_exposure(const struct device *dev)
 		return -ERANGE;
 	}
 	/* Keep the auto-to-manual snapshot within the writable range. */
-	return CLAMP((exposure & 0xfffff) >> 4, 1U, vts - 4);
+	max = MIN(vts - 4, (uint32_t)data->ctrls[OV5640_CTRL_EXPOSURE].range.max);
+
+	return CLAMP((exposure & 0xfffff) >> 4, 1U, max);
 }
 
 static int ov5640_get_wb(const struct device *dev)
