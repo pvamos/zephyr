@@ -708,6 +708,19 @@ static void IRAM_ATTR dma_esp32_isr_handle(const struct device *dev, uint8_t rx_
 }
 #endif
 
+/* Camera PSRAM RX chains must preserve the configured 64-byte burst alignment. */
+static bool dma_esp32_cam_psram_64(const struct dma_esp32_channel *channel, uint32_t addr)
+{
+#if defined(CONFIG_SOC_SERIES_ESP32S3) && defined(CONFIG_SOC_FAMILY_ESPRESSIF_SPIRAM)
+	return channel->dir == DMA_RX && channel->periph_id == SOC_GDMA_TRIG_PERIPH_CAM0 &&
+	       channel->burst_length == 64 && esp_ptr_dma_ext_capable((void *)addr);
+#else
+	ARG_UNUSED(channel);
+	ARG_UNUSED(addr);
+	return false;
+#endif
+}
+
 static int dma_esp32_config_descriptor(struct dma_esp32_channel *dma_channel,
 				       struct dma_block_config *block)
 {
@@ -717,6 +730,7 @@ static int dma_esp32_config_descriptor(struct dma_esp32_channel *dma_channel,
 	}
 
 	uint32_t target_address = 0, block_size = 0;
+	uint32_t max_block_size = DMA_DESCRIPTOR_BUFFER_MAX_SIZE_4B_ALIGNED;
 	esp_dma_desc_t *desc_iter = dma_channel->desc_list;
 
 	for (int i = 0; i < ARRAY_SIZE(dma_channel->desc_list); ++i) {
@@ -757,6 +771,13 @@ static int dma_esp32_config_descriptor(struct dma_esp32_channel *dma_channel,
 			}
 
 			block_size = block->block_size;
+			max_block_size = DMA_DESCRIPTOR_BUFFER_MAX_SIZE_4B_ALIGNED;
+			if (dma_esp32_cam_psram_64(dma_channel, target_address)) {
+				if ((target_address | block_size) & 63U) {
+					return -EINVAL;
+				}
+				max_block_size = ROUND_DOWN(max_block_size, 64U);
+			}
 
 			if (block_size == 0) {
 				LOG_ERR("Zero-length DMA block is not allowed");
@@ -766,8 +787,8 @@ static int dma_esp32_config_descriptor(struct dma_esp32_channel *dma_channel,
 
 		uint32_t buffer_size;
 
-		if (block_size > DMA_DESCRIPTOR_BUFFER_MAX_SIZE_4B_ALIGNED) {
-			buffer_size = DMA_DESCRIPTOR_BUFFER_MAX_SIZE_4B_ALIGNED;
+		if (block_size > max_block_size) {
+			buffer_size = max_block_size;
 		} else {
 			buffer_size = block_size;
 		}
@@ -1456,19 +1477,12 @@ static int dma_esp32_reload(const struct device *dev, uint32_t channel, uint32_t
 		return dma_esp32_tx_append(data, dma_channel, src, size);
 	}
 
-#if defined(CONFIG_SOC_SERIES_ESP32S3) && defined(CONFIG_SOC_FAMILY_ESPRESSIF_SPIRAM)
-	/*
-	 * Match the LCD_CAM initial RX chain for 64-byte PSRAM bursts.
-	 * Every descriptor boundary must retain the burst alignment.
-	 */
-	if (dma_channel->dir == DMA_RX && dma_channel->periph_id == SOC_GDMA_TRIG_PERIPH_CAM0 &&
-	    esp_ptr_dma_ext_capable((void *)dst) && dma_channel->burst_length == 64) {
+	if (dma_esp32_cam_psram_64(dma_channel, dst)) {
 		if ((dst | size) & 63U) {
 			return -EINVAL;
 		}
-		max_block_size = ROUND_DOWN(DMA_DESCRIPTOR_BUFFER_MAX_SIZE_4B_ALIGNED, 64U);
+		max_block_size = ROUND_DOWN(max_block_size, 64U);
 	}
-#endif
 	if (size > ARRAY_SIZE(dma_channel->desc_list) * max_block_size) {
 		LOG_ERR("Not enough DMA descriptors. Increase CONFIG_DMA_ESP32_MAX_DESCRIPTOR_NUM");
 		return -EINVAL;
