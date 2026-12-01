@@ -417,7 +417,14 @@ static int video_esp32_enqueue(const struct device *dev, struct video_buffer *vb
 		}
 		vbuf->bytesused = vbuf->size;
 	} else {
-		vbuf->bytesused = data->video_format.pitch * data->video_format.height;
+		uint64_t frame_size = (uint64_t)data->video_format.pitch *
+				      data->video_format.height;
+
+		if (!vbuf->buffer || !frame_size || frame_size > UINT32_MAX ||
+		    frame_size > vbuf->size) {
+			return -EINVAL;
+		}
+		vbuf->bytesused = frame_size;
 	}
 	vbuf->line_offset = 0;
 
