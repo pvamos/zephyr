@@ -202,6 +202,22 @@ void video_esp32_dma_rx_done(const struct device *dev, void *user_data, uint32_t
 	}
 }
 
+static int video_esp32_stop_dma(struct video_esp32_data *data)
+{
+	const struct video_esp32_config *cfg = data->config;
+	int ret;
+
+	ret = dma_stop(cfg->dma_dev, cfg->rx_dma_channel);
+	cam_hal_stop_streaming(&data->hal);
+	if (ret) {
+		LOG_ERR("Unable to stop DMA (%d)", ret);
+		return ret;
+	}
+
+	data->is_streaming = false;
+	return 0;
+}
+
 static int video_esp32_set_stream(const struct device *dev, bool enable, enum video_buf_type type)
 {
 	const struct video_esp32_config *cfg = dev->config;
@@ -213,25 +229,19 @@ static int video_esp32_set_stream(const struct device *dev, bool enable, enum vi
 	uint32_t buffer_size = 0;
 	uint32_t block_size = VIDEO_ESP32_DMA_BUFFER_MAX_SIZE;
 	int error = 0;
+	int ret;
 
 	if (!enable) {
 		LOG_DBG("Stop streaming");
 
-		if (video_stream_stop(cfg->source_dev, type)) {
-			LOG_ERR("Failed to start source device %s", cfg->source_dev->name);
-			return -EIO;
-		}
-
-		data->is_streaming = false;
-		error = dma_stop(cfg->dma_dev, cfg->rx_dma_channel);
+		error = video_stream_stop(cfg->source_dev, type);
 		if (error) {
-			LOG_ERR("Unable to stop DMA (%d)", error);
-			return error;
+			LOG_ERR("Failed to stop source device %s", cfg->source_dev->name);
 		}
 
-		cam_hal_stop_streaming(&data->hal);
-
-		return 0;
+		/* Stop local acquisition even if the source cannot be stopped. */
+		ret = video_esp32_stop_dma(data);
+		return ret ? ret : error;
 	}
 
 	if (data->is_streaming || data->active_vbuf) {
@@ -324,10 +334,12 @@ static int video_esp32_set_stream(const struct device *dev, bool enable, enum vi
 		goto abort_buffer;
 	}
 
+	/* Retain ownership until DMA is known to have stopped. */
+	data->is_streaming = true;
 	error = dma_start(cfg->dma_dev, cfg->rx_dma_channel);
 	if (error) {
 		LOG_ERR("Unable to start DMA (%d)", error);
-		return error;
+		goto stop_dma;
 	}
 
 	cam_hal_start_streaming(&data->hal);
@@ -335,19 +347,30 @@ static int video_esp32_set_stream(const struct device *dev, bool enable, enum vi
 	error = video_stream_start(cfg->source_dev, type);
 	if (error) {
 		LOG_ERR("Failed to start source device %s", cfg->source_dev->name);
-		return error;
+		ret = video_stream_stop(cfg->source_dev, type);
+		if (ret) {
+			LOG_ERR("Failed to stop source device %s (%d)", cfg->source_dev->name, ret);
+		}
+		goto stop_dma;
 	}
-	data->is_streaming = true;
 
 	return 0;
 
+stop_dma:
+	ret = video_esp32_stop_dma(data);
+	if (ret) {
+		return ret;
+	}
+
 abort_buffer:
-	/* DMA has not started: return the reserved buffer without a valid frame. */
+	/* No DMA transfer is active: return the reserved buffer without a valid frame. */
 	vbuf = data->active_vbuf;
-	data->active_vbuf = NULL;
-	vbuf->bytesused = 0;
-	k_fifo_put(&data->fifo_out, vbuf);
-	VIDEO_ESP32_RAISE_OUT_SIG_IF_ENABLED(VIDEO_BUF_ABORTED)
+	if (vbuf) {
+		data->active_vbuf = NULL;
+		vbuf->bytesused = 0;
+		k_fifo_put(&data->fifo_out, vbuf);
+		VIDEO_ESP32_RAISE_OUT_SIG_IF_ENABLED(VIDEO_BUF_ABORTED)
+	}
 
 	return error;
 }
@@ -498,26 +521,20 @@ static int video_esp32_flush(const struct device *dev, bool cancel)
 	struct video_buffer *vbuf = NULL;
 
 	if (cancel) {
-		if (data->video_format.pixelformat == VIDEO_PIX_FMT_JPEG && data->is_streaming) {
+		if (data->is_streaming) {
 			return -EBUSY;
 		}
 		if (data->active_vbuf) {
-			if (data->video_format.pixelformat == VIDEO_PIX_FMT_JPEG) {
-				data->active_vbuf->bytesused = 0;
-			}
-			k_fifo_put(&data->fifo_out, data->active_vbuf);
+			vbuf = data->active_vbuf;
 			data->active_vbuf = NULL;
+			vbuf->bytesused = 0;
+			k_fifo_put(&data->fifo_out, vbuf);
+			VIDEO_ESP32_RAISE_OUT_SIG_IF_ENABLED(VIDEO_BUF_ABORTED)
 		}
 		while ((vbuf = k_fifo_get(&data->fifo_in, K_NO_WAIT)) != NULL) {
-			if (data->video_format.pixelformat == VIDEO_PIX_FMT_JPEG) {
-				vbuf->bytesused = 0;
-			}
+			vbuf->bytesused = 0;
 			k_fifo_put(&data->fifo_out, vbuf);
-#ifdef CONFIG_POLL
-			if (data->signal_out) {
-				k_poll_signal_raise(data->signal_out, VIDEO_BUF_ABORTED);
-			}
-#endif
+			VIDEO_ESP32_RAISE_OUT_SIG_IF_ENABLED(VIDEO_BUF_ABORTED)
 		}
 	} else {
 		while (!k_fifo_is_empty(&data->fifo_in)) {
