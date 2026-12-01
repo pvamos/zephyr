@@ -165,9 +165,19 @@ void video_esp32_dma_rx_done(const struct device *dev, void *user_data, uint32_t
 			 snapshot.total_copied < capacity) ? snapshot.total_copied : 0;
 	} else {
 		data->active_vbuf->timestamp = k_uptime_get_32();
+		/* A camera EOF is not proof that the complete fixed-size frame arrived. */
+		if (IS_ENABLED(CONFIG_SOC_SERIES_ESP32S3)) {
+			struct dma_status snapshot = {0};
+			int ret = dma_get_status(dev, channel, &snapshot);
+
+			if (ret || snapshot.total_copied != data->active_vbuf->bytesused) {
+				data->active_vbuf->bytesused = 0;
+			}
+		}
 	}
 
-	bool invalid = jpeg && !data->active_vbuf->bytesused;
+	bool invalid = (jpeg || IS_ENABLED(CONFIG_SOC_SERIES_ESP32S3)) &&
+		       !data->active_vbuf->bytesused;
 
 	k_fifo_put(&data->fifo_out, data->active_vbuf);
 	if (invalid) {
