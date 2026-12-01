@@ -152,7 +152,6 @@ static void video_esp32_complete_rx(const struct device *dev, struct video_esp32
 	if (jpeg) {
 		struct dma_status snapshot = {0};
 		size_t capacity = data->active_vbuf->bytesused;
-		int ret;
 
 		cam_hal_stop_streaming(&data->hal);
 		data->active_vbuf->timestamp = k_uptime_get_32();
@@ -166,7 +165,7 @@ static void video_esp32_complete_rx(const struct device *dev, struct video_esp32
 		/* A camera EOF is not proof that the complete fixed-size frame arrived. */
 		if (IS_ENABLED(CONFIG_SOC_SERIES_ESP32S3)) {
 			struct dma_status snapshot = {0};
-			int ret = dma_get_status(dev, channel, &snapshot);
+			ret = dma_get_status(dev, channel, &snapshot);
 
 			if (ret || snapshot.total_copied != data->active_vbuf->bytesused) {
 				data->active_vbuf->bytesused = 0;
@@ -406,12 +405,17 @@ abort_buffer:
 static int video_esp32_get_caps(const struct device *dev, struct video_caps *caps)
 {
 	const struct video_esp32_config *config = dev->config;
+	int ret;
 
-	/* Two buffers are needed to perform transfers */
-	caps->min_vbuf_count = 2;
+	ret = video_get_caps(config->source_dev, caps);
+	if (ret < 0) {
+		return ret;
+	}
 
-	/* Forward the message to the source device */
-	return video_get_caps(config->source_dev, caps);
+	/* Keep the receiver's minimum and any larger source requirement. */
+	caps->min_vbuf_count = MAX(caps->min_vbuf_count, 2);
+
+	return 0;
 }
 
 static int video_esp32_get_fmt(const struct device *dev, struct video_format *fmt)
@@ -435,6 +439,12 @@ static int video_esp32_get_fmt(const struct device *dev, struct video_format *fm
 	return 0;
 }
 
+static bool video_esp32_format_busy(struct video_esp32_data *data)
+{
+	return data->is_streaming || data->active_vbuf || !k_fifo_is_empty(&data->fifo_in) ||
+	       !k_fifo_is_empty(&data->fifo_out);
+}
+
 static int video_esp32_set_fmt(const struct device *dev, struct video_format *fmt)
 {
 	const struct video_esp32_config *cfg = dev->config;
@@ -445,10 +455,7 @@ static int video_esp32_set_fmt(const struct device *dev, struct video_format *fm
 	    !IS_ENABLED(CONFIG_SOC_SERIES_ESP32S3)) {
 		return -ENOTSUP;
 	}
-	if ((fmt->pixelformat == VIDEO_PIX_FMT_JPEG ||
-	     data->video_format.pixelformat == VIDEO_PIX_FMT_JPEG) &&
-	    (data->is_streaming || data->active_vbuf || !k_fifo_is_empty(&data->fifo_in) ||
-	     !k_fifo_is_empty(&data->fifo_out))) {
+	if (video_esp32_format_busy(data)) {
 		return -EBUSY;
 	}
 
@@ -668,6 +675,10 @@ int video_esp32_set_selection(const struct device *dev, struct video_selection *
 	const struct video_esp32_config *cfg = dev->config;
 	int ret;
 
+	if (video_esp32_format_busy(data)) {
+		return -EBUSY;
+	}
+
 	ret = video_set_selection(cfg->source_dev, sel);
 	if (ret < 0) {
 		return ret;
@@ -679,7 +690,7 @@ int video_esp32_set_selection(const struct device *dev, struct video_selection *
 		return ret;
 	}
 
-	return 0;
+	return video_estimate_fmt_size(&data->video_format);
 }
 
 int video_esp32_get_selection(const struct device *dev, struct video_selection *sel)
