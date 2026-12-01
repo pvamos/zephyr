@@ -165,6 +165,7 @@ static void video_esp32_complete_rx(const struct device *dev, struct video_esp32
 		/* A camera EOF is not proof that the complete fixed-size frame arrived. */
 		if (IS_ENABLED(CONFIG_SOC_SERIES_ESP32S3)) {
 			struct dma_status snapshot = {0};
+
 			ret = dma_get_status(dev, channel, &snapshot);
 
 			if (ret || snapshot.total_copied != data->active_vbuf->bytesused) {
