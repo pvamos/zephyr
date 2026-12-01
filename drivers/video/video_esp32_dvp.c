@@ -407,6 +407,8 @@ static int video_esp32_get_caps(const struct device *dev, struct video_caps *cap
 	const struct video_esp32_config *config = dev->config;
 	int ret;
 
+	/* The source may leave min_vbuf_count unchanged. */
+	caps->min_vbuf_count = 2;
 	ret = video_get_caps(config->source_dev, caps);
 	if (ret < 0) {
 		return ret;
