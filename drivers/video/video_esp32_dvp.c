@@ -21,6 +21,7 @@
 #include <zephyr/drivers/video.h>
 #include <zephyr/drivers/interrupt_controller/intc_esp32.h>
 #include <zephyr/kernel.h>
+#include <zephyr/spinlock.h>
 #include <zephyr/sys/atomic.h>
 #include <hal/cam_hal.h>
 #include <hal/cam_ll.h>
@@ -71,6 +72,8 @@ struct video_esp32_data {
 	struct video_format video_format;
 	struct video_buffer *active_vbuf;
 	bool is_streaming;
+	struct k_spinlock capture_lock;
+	bool capture_enabled;
 	atomic_t jpeg_rx_error;
 	/* Private FIFO item used to wake a blocked dequeuer on DMA failure. */
 	struct video_buffer jpeg_error_token;
@@ -117,10 +120,9 @@ static void video_esp32_jpeg_fail(struct video_esp32_data *data, int error)
 	}
 }
 
-void video_esp32_dma_rx_done(const struct device *dev, void *user_data, uint32_t channel,
-			     int status)
+static void video_esp32_complete_rx(const struct device *dev, struct video_esp32_data *data,
+				    uint32_t channel, int status)
 {
-	struct video_esp32_data *data = user_data;
 	bool jpeg = data->video_format.pixelformat == VIDEO_PIX_FMT_JPEG;
 
 	if (jpeg && atomic_get(&data->jpeg_rx_error)) {
@@ -202,10 +204,28 @@ void video_esp32_dma_rx_done(const struct device *dev, void *user_data, uint32_t
 	}
 }
 
+static void video_esp32_dma_rx_done(const struct device *dev, void *user_data, uint32_t channel,
+				    int status)
+{
+	struct video_esp32_data *data = user_data;
+	k_spinlock_key_t key = k_spin_lock(&data->capture_lock);
+
+	if (data->capture_enabled) {
+		video_esp32_complete_rx(dev, data, channel, status);
+	}
+
+	k_spin_unlock(&data->capture_lock, key);
+}
+
 static int video_esp32_stop_dma(struct video_esp32_data *data)
 {
 	const struct video_esp32_config *cfg = data->config;
 	int ret;
+	k_spinlock_key_t key = k_spin_lock(&data->capture_lock);
+
+	/* Wait for an in-progress completion and prevent subsequent DMA reloads. */
+	data->capture_enabled = false;
+	k_spin_unlock(&data->capture_lock, key);
 
 	ret = dma_stop(cfg->dma_dev, cfg->rx_dma_channel);
 	cam_hal_stop_streaming(&data->hal);
@@ -336,6 +356,11 @@ static int video_esp32_set_stream(const struct device *dev, bool enable, enum vi
 
 	/* Retain ownership until DMA is known to have stopped. */
 	data->is_streaming = true;
+	k_spinlock_key_t key = k_spin_lock(&data->capture_lock);
+
+	data->capture_enabled = true;
+	k_spin_unlock(&data->capture_lock, key);
+
 	error = dma_start(cfg->dma_dev, cfg->rx_dma_channel);
 	if (error) {
 		LOG_ERR("Unable to start DMA (%d)", error);
