@@ -642,7 +642,8 @@ static const struct ov5640_mode_config csi2_modes[] = {
 		.def_frmrate = OV5640_30_FPS,
 	}};
 
-static const int ov5640_frame_rates[] = {OV5640_60_FPS, OV5640_30_FPS, OV5640_15_FPS};
+/* Keep indices aligned with the per-mode PLL configuration tables. */
+static const int ov5640_frame_rates[] = {OV5640_15_FPS, OV5640_30_FPS, OV5640_60_FPS};
 
 static const struct ov5640_frmrate_config dvp_frmrate_params[] = {
 	/* TODO - pixelrate value to be measured and fixed in DVP mode */
@@ -754,7 +755,12 @@ static int ov5640_set_frmival(const struct device *dev, struct video_frmival *fr
 	uint8_t i, ind = 0;
 	uint32_t desired_frmrate, best_match = ov5640_frame_rates[ind];
 
-	desired_frmrate = DIV_ROUND_CLOSEST(frmival->denominator, frmival->numerator);
+	if (!frmival->numerator || !frmival->denominator || !drv_data->cur_mode) {
+		return -EINVAL;
+	}
+
+	desired_frmrate = DIV_ROUND_CLOSEST((uint64_t)frmival->denominator,
+					    frmival->numerator);
 
 	/* Find the supported frame rate closest to the desired one */
 	for (i = 0; i < ARRAY_SIZE(ov5640_frame_rates); i++) {
@@ -904,35 +910,26 @@ static int ov5640_set_fmt(const struct device *dev, struct video_format *fmt)
 {
 	struct ov5640_data *drv_data = dev->data;
 	const struct ov5640_config *cfg = dev->config;
-	int ret, i;
+	int ret;
+	size_t i, cap_index;
 	bool was_jpeg = drv_data->fmt.pixelformat == VIDEO_PIX_FMT_JPEG;
 	struct video_frmival def_frmival;
 	const struct video_format_cap *fmts;
 	const struct ov5640_mode_config *modes;
-	size_t num_fmts;
 	size_t array_size_modes;
 
 	if (ov5640_is_dvp(dev)) {
 		fmts = dvp_fmts;
 		modes = dvp_modes;
-		num_fmts = ARRAY_SIZE(dvp_fmts);
 		array_size_modes = ARRAY_SIZE(dvp_modes);
 	} else {
 		fmts = csi2_fmts;
 		modes = csi2_modes;
-		num_fmts = ARRAY_SIZE(csi2_fmts);
 		array_size_modes = ARRAY_SIZE(csi2_modes);
 	}
 
-	for (i = 0; i < num_fmts; ++i) {
-		if (fmt->pixelformat == fmts[i].pixelformat && fmt->width >= fmts[i].width_min &&
-		    fmt->width <= fmts[i].width_max && fmt->height >= fmts[i].height_min &&
-		    fmt->height <= fmts[i].height_max) {
-			break;
-		}
-	}
-
-	if (i == num_fmts) {
+	ret = video_format_caps_index(fmts, fmt, &cap_index);
+	if (ret) {
 		LOG_ERR("Unsupported pixel format or resolution");
 		return -ENOTSUP;
 	}
@@ -979,6 +976,10 @@ static int ov5640_set_fmt(const struct device *dev, struct video_format *fmt)
 
 		drv_data->cur_mode = &modes[i];
 		break;
+	}
+
+	if (i == array_size_modes) {
+		return -ENOTSUP;
 	}
 
 	/* Set pixel format */
@@ -1485,16 +1486,23 @@ static int ov5640_get_frmival(const struct device *dev, struct video_frmival *fr
 
 static int ov5640_enum_frmival(const struct device *dev, struct video_frmival_enum *fie)
 {
+	const struct video_format_cap *fmts;
 	const struct ov5640_mode_config *modes;
 	size_t array_size_modes;
-	uint8_t i = 0;
+	size_t i, cap_index;
 
 	if (ov5640_is_dvp(dev)) {
+		fmts = dvp_fmts;
 		modes = dvp_modes;
 		array_size_modes = ARRAY_SIZE(dvp_modes);
 	} else {
+		fmts = csi2_fmts;
 		modes = csi2_modes;
 		array_size_modes = ARRAY_SIZE(csi2_modes);
+	}
+
+	if (video_format_caps_index(fmts, fie->format, &cap_index)) {
+		return -EINVAL;
 	}
 
 	for (i = 0; i < array_size_modes; i++) {
@@ -1505,11 +1513,7 @@ static int ov5640_enum_frmival(const struct device *dev, struct video_frmival_en
 	}
 
 	if (i == array_size_modes || fie->index >= ARRAY_SIZE(ov5640_frame_rates) ||
-	    ov5640_frame_rates[fie->index] > modes[i].max_frmrate ||
-	    (ov5640_is_dvp(dev) && modes[i].width == 2592 &&
-	     fie->format->pixelformat != VIDEO_PIX_FMT_JPEG) ||
-	    (fie->format->pixelformat == VIDEO_PIX_FMT_JPEG &&
-	     (!ov5640_is_dvp(dev) || modes[i].width != 2592))) {
+	    ov5640_frame_rates[fie->index] > modes[i].max_frmrate) {
 		return -EINVAL;
 	}
 
