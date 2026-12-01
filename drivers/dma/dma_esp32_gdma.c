@@ -588,13 +588,14 @@ static void IRAM_ATTR dma_esp32_isr_handle_rx(const struct device *dev,
 	    ((intr_status & (GDMA_LL_EVENT_RX_DESC_ERROR | GDMA_LL_EVENT_RX_ERR_EOF)) ||
 	     ((intr_status & GDMA_LL_EVENT_RX_DESC_EMPTY) &&
 	      !(intr_status & GDMA_LL_EVENT_RX_SUC_EOF)))) {
-		status = (intr_status & (GDMA_LL_EVENT_RX_DESC_ERROR |
-					 GDMA_LL_EVENT_RX_ERR_EOF)) ? -EIO : -ENOSPC;
+		status = (intr_status & (GDMA_LL_EVENT_RX_DESC_ERROR | GDMA_LL_EVENT_RX_ERR_EOF))
+				 ? -EIO
+				 : -ENOSPC;
 		pm_unlock = true;
 
 		/* Avoid repeated terminal interrupts until stop/rearm. */
-		gdma_hal_enable_intr(&data->hal, rx->channel_id,
-				     GDMA_CHANNEL_DIRECTION_RX, GDMA_LL_RX_EVENT_MASK, false);
+		gdma_hal_enable_intr(&data->hal, rx->channel_id, GDMA_CHANNEL_DIRECTION_RX,
+				     GDMA_LL_RX_EVENT_MASK, false);
 		goto notify_locked;
 	}
 #endif
@@ -628,8 +629,7 @@ notify_locked:
 	}
 #endif
 #if defined(CONFIG_SOC_SERIES_ESP32S3)
-	rx->camera_eof_callback = cb != NULL &&
-				  status == DMA_STATUS_COMPLETE &&
+	rx->camera_eof_callback = cb != NULL && status == DMA_STATUS_COMPLETE &&
 				  rx->periph_id == SOC_GDMA_TRIG_PERIPH_CAM0;
 #endif
 	k_spin_unlock(&data->lock, key);
@@ -796,8 +796,8 @@ static void dma_esp32_publish_descriptors(struct dma_esp32_channel *dma_channel,
 }
 
 /* Camera PSRAM RX chains must preserve the configured burst alignment. */
-static bool dma_esp32_cam_psram_64(const struct dma_esp32_channel *channel,
-				  uint32_t addr, uint32_t burst_length)
+static bool dma_esp32_cam_psram_64(const struct dma_esp32_channel *channel, uint32_t addr,
+				   uint32_t burst_length)
 {
 #if defined(CONFIG_SOC_SERIES_ESP32S3) && defined(CONFIG_SOC_FAMILY_ESPRESSIF_SPIRAM)
 	return channel->dir == DMA_RX && channel->periph_id == SOC_GDMA_TRIG_PERIPH_CAM0 &&
@@ -1314,13 +1314,11 @@ static int dma_esp32_start(const struct device *dev, uint32_t channel)
 #if defined(CONFIG_SOC_SERIES_ESP32S3)
 			if (dma_channel->periph_id == SOC_GDMA_TRIG_PERIPH_CAM0) {
 				events |= GDMA_LL_EVENT_RX_DESC_EMPTY |
-					  GDMA_LL_EVENT_RX_DESC_ERROR |
-					  GDMA_LL_EVENT_RX_ERR_EOF;
+					  GDMA_LL_EVENT_RX_DESC_ERROR | GDMA_LL_EVENT_RX_ERR_EOF;
 			}
 #endif
-			gdma_hal_enable_intr(
-				&data->hal, dma_channel->channel_id, GDMA_CHANNEL_DIRECTION_RX,
-				events, true);
+			gdma_hal_enable_intr(&data->hal, dma_channel->channel_id,
+					     GDMA_CHANNEL_DIRECTION_RX, events, true);
 			gdma_hal_start_with_desc(&data->hal, dma_channel->channel_id,
 						 GDMA_CHANNEL_DIRECTION_RX,
 						 (intptr_t)dma_channel->desc_list);
@@ -1419,8 +1417,8 @@ static int dma_esp32_stop(const struct device *dev, uint32_t channel)
  * The caller holds the controller lock.
  */
 static int IRAM_ATTR dma_esp32_camera_eof_status(struct dma_esp32_data *data,
-						struct dma_esp32_channel *rx,
-						struct dma_status *status)
+						 struct dma_esp32_channel *rx,
+						 struct dma_status *status)
 {
 	uintptr_t address = (uintptr_t)dma_ll_rx_get_suc_eof_desc(data, rx->channel_id);
 	esp_dma_desc_t *eof = dma_esp32_get_desc(rx, address);
@@ -1439,8 +1437,8 @@ static int IRAM_ATTR dma_esp32_camera_eof_status(struct dma_esp32_data *data,
 		uint32_t size = nc->dw0.size;
 		uint32_t length = nc->dw0.length;
 
-		if (nc->dw0.owner == DMA_DESCRIPTOR_BUFFER_OWNER_DMA ||
-		    size == 0U || length > size) {
+		if (nc->dw0.owner == DMA_DESCRIPTOR_BUFFER_OWNER_DMA || size == 0U ||
+		    length > size) {
 			return -EIO;
 		}
 		if (i != index && (length != size || nc->next != desc + 1)) {

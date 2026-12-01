@@ -158,8 +158,9 @@ static void video_esp32_complete_rx(const struct device *dev, struct video_esp32
 		ret = dma_get_status(dev, channel, &snapshot);
 		/* A full-capacity completion is ambiguous; reject it. */
 		data->active_vbuf->bytesused =
-			(!ret && snapshot.total_copied > 0 &&
-			 snapshot.total_copied < capacity) ? snapshot.total_copied : 0;
+			(!ret && snapshot.total_copied > 0 && snapshot.total_copied < capacity)
+				? snapshot.total_copied
+				: 0;
 	} else {
 		data->active_vbuf->timestamp = k_uptime_get_32();
 		/* A camera EOF is not proof that the complete fixed-size frame arrived. */
@@ -275,8 +276,8 @@ static int video_esp32_set_stream(const struct device *dev, bool enable, enum vi
 
 	LOG_DBG("Start streaming");
 
-	if ((data->video_format.pixelformat == VIDEO_PIX_FMT_JPEG ||
-	     atomic_get(&data->rx_error)) && !k_fifo_is_empty(&data->fifo_out)) {
+	if ((data->video_format.pixelformat == VIDEO_PIX_FMT_JPEG || atomic_get(&data->rx_error)) &&
+	    !k_fifo_is_empty(&data->fifo_out)) {
 		return -EBUSY;
 	}
 	atomic_set(&data->rx_error, 0);
@@ -454,8 +455,7 @@ static int video_esp32_set_fmt(const struct device *dev, struct video_format *fm
 	struct video_esp32_data *data = dev->data;
 	int ret;
 
-	if (fmt->pixelformat == VIDEO_PIX_FMT_JPEG &&
-	    !IS_ENABLED(CONFIG_SOC_SERIES_ESP32S3)) {
+	if (fmt->pixelformat == VIDEO_PIX_FMT_JPEG && !IS_ENABLED(CONFIG_SOC_SERIES_ESP32S3)) {
 		return -ENOTSUP;
 	}
 	if (video_esp32_format_busy(data)) {
@@ -491,8 +491,8 @@ static int video_esp32_enqueue(const struct device *dev, struct video_buffer *vb
 		}
 		vbuf->bytesused = vbuf->size;
 	} else {
-		uint64_t frame_size = (uint64_t)data->video_format.pitch *
-				      data->video_format.height;
+		uint64_t frame_size =
+			(uint64_t)data->video_format.pitch * data->video_format.height;
 
 		if (!vbuf->buffer || !frame_size || frame_size > UINT32_MAX ||
 		    frame_size > vbuf->size) {
