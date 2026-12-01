@@ -56,6 +56,16 @@ LOG_MODULE_REGISTER(video_ov5640, CONFIG_VIDEO_LOG_LEVEL);
 #define SYS_ROOT_DIV_REG 0x3108
 #define PCLK_PERIOD_REG  0x4837
 
+#define TIMING_PCLK_DIV_REG    0x3824
+#define FORMAT_CTRL00_REG      0x4300
+#define JPEG_CTRL07_REG        0x4407
+#define JPEG_ORIENTATION_REG   0x4514
+#define REG4520                0x4520
+#define VFIFO_CTRL0C_REG       0x460c
+#define JPG_MODE_SELECT_REG    0x4713
+#define DVP_CTRL1C_REG         0x471c
+#define ISP_FORMAT_MUX_REG     0x501f
+
 #define TIMING_HS      0x3800
 #define TIMING_VS      0x3802
 #define TIMING_HW      0x3804
@@ -246,7 +256,7 @@ static const struct video_reg16 init_params_common[] = {
 	{0x302d, 0x60},
 	{0x3620, 0x52},
 	{0x371b, 0x20},
-	{0x471c, 0x50},
+	{DVP_CTRL1C_REG, 0x50},
 	{0x3a13, 0x43},
 	{0x3a18, 0x00},
 	{0x3a19, 0x7c},
@@ -457,8 +467,8 @@ static const struct video_reg16 init_params_dvp[] = {
 	{0x3a15, 0xc4},
 	{IO_MIPI_CTRL00_REG, 0x58},
 	{SYSTEM_CONTROL1_REG, 0x00},
-	{0x4713, 0x04},
-	{0x4407, 0x04},
+	{JPG_MODE_SELECT_REG, 0x04},
+	{JPEG_CTRL07_REG, 0x04},
 	{0x460b, 0x35},
 	{0x3406, 0x01},
 	{0x3400, 0x06},
@@ -570,7 +580,8 @@ static const struct video_reg16 jpeg_5mp_res_params[] = {
 	OV5640_REG16_DATA16_BE(TIMING_VOFFSET, 4),
 	{TIMING_X_INC, 0x11}, {TIMING_Y_INC, 0x11},
 	{TIMING_TC_REG20_REG, 0x40}, {TIMING_TC_REG21_REG, 0x06},
-	{0x4514, 0xbb}, {0x4520, 0x10},
+	{JPEG_ORIENTATION_REG, 0xbb},
+	{REG4520, 0x10},
 	{ISP_CTRL01_REG, 0x83},
 };
 
@@ -812,7 +823,7 @@ static int ov5640_set_jpeg_quality(const struct device *dev, int quality)
 	const struct ov5640_config *cfg = dev->config;
 	uint8_t qs = DIV_ROUND_CLOSEST((100 - quality) * 63, 99);
 
-	return video_write_cci_reg(&cfg->i2c, OV5640_REG8(0x4407), qs);
+	return video_write_cci_reg(&cfg->i2c, OV5640_REG8(JPEG_CTRL07_REG), qs);
 }
 
 /* Full-sensor non-binned DVP readout orientation. */
@@ -836,7 +847,7 @@ static int ov5640_set_jpeg_orientation(const struct device *dev)
 	 * Non-binned mapping follows OV5640 set_image_options() in
 	 * Espressif esp32-camera.
 	 */
-	return video_write_cci_reg(&cfg->i2c, OV5640_REG8(0x4514),
+	return video_write_cci_reg(&cfg->i2c, OV5640_REG8(JPEG_ORIENTATION_REG),
 				   (reg20 & BIT(1)) ? 0x00 :
 				   ((reg21 & BIT(1)) ? 0xbb : 0x88));
 }
@@ -846,11 +857,15 @@ static int ov5640_set_fmt_jpeg(const struct device *dev)
 	const struct ov5640_config *cfg = dev->config;
 	struct ov5640_data *drv_data = dev->data;
 	static const struct video_reg16 jpeg_params[] = {
-		{0x501f, 0x00}, {0x4300, 0x30},
-		{SYS_RESET02_REG, 0x00}, {SYS_CLK_ENABLE02_REG, 0xff},
-		{0x471c, 0x50}, {0x4713, 0x02},
+		{ISP_FORMAT_MUX_REG, 0x00},
+		{FORMAT_CTRL00_REG, 0x30},
+		{SYS_RESET02_REG, 0x00},
+		{SYS_CLK_ENABLE02_REG, 0xff},
+		{DVP_CTRL1C_REG, 0x50},
+		{JPG_MODE_SELECT_REG, 0x02},
 		/* Conservative DVP JPEG pixel-clock divider. */
-		{0x3824, 0x08}, {0x460c, 0x22},
+		{TIMING_PCLK_DIV_REG, 0x08},
+		{VFIFO_CTRL0C_REG, 0x22},
 	};
 	int ret;
 
@@ -888,13 +903,16 @@ static int ov5640_restore_dvp_rgb(const struct device *dev)
 	const struct ov5640_config *cfg = dev->config;
 	struct ov5640_data *data = dev->data;
 	const struct video_reg16 rgb_params[] = {
-		{SYS_RESET02_REG, 0x1c}, {SYS_CLK_ENABLE02_REG, 0xc3},
-		{0x471c, 0x50}, {0x4713, 0x04},
+		{SYS_RESET02_REG, 0x1c},
+		{SYS_CLK_ENABLE02_REG, 0xc3},
+		{DVP_CTRL1C_REG, 0x50},
+		{JPG_MODE_SELECT_REG, 0x04},
 		{TIMING_TC_REG20_REG,
 		 data->ctrls[OV5640_CTRL_VFLIP].val ? 0x47 : 0x41},
 		{TIMING_TC_REG21_REG,
 		 data->ctrls[OV5640_CTRL_HFLIP].val ? 0x01 : 0x07},
-		{0x4514, 0x00}, {0x4520, 0x00},
+		{JPEG_ORIENTATION_REG, 0x00},
+		{REG4520, 0x00},
 	};
 	int ret;
 
@@ -934,7 +952,10 @@ static int ov5640_set_fmt(const struct device *dev, struct video_format *fmt)
 		return -ENOTSUP;
 	}
 
-	if (!memcmp(&drv_data->fmt, fmt, sizeof(drv_data->fmt))) {
+	/* Pitch and size are receiver metadata, not sensor mode parameters. */
+	if (drv_data->fmt.pixelformat == fmt->pixelformat &&
+	    drv_data->fmt.width == fmt->width && drv_data->fmt.height == fmt->height) {
+		drv_data->fmt = *fmt;
 		return 0;
 	}
 
@@ -954,16 +975,16 @@ static int ov5640_set_fmt(const struct device *dev, struct video_format *fmt)
 		/* In all resolution except HD, set DVP PCLK divider in manual mode */
 		if (fmt->width != 1280 || fmt->height != 720) {
 			struct video_reg16 pclk_divider[] = {
-				{0x3824, 0x02},
-				{0x460c, 0x22},
+				{TIMING_PCLK_DIV_REG, 0x02},
+				{VFIFO_CTRL0C_REG, 0x22},
 			};
 
 			ret = video_write_cci_multiregs16(&cfg->i2c, pclk_divider,
 							  ARRAY_SIZE(pclk_divider));
 		} else {
 			struct video_reg16 pclk_divider[] = {
-				{0x3824, 0x04},
-				{0x460c, 0x20},
+				{TIMING_PCLK_DIV_REG, 0x04},
+				{VFIFO_CTRL0C_REG, 0x20},
 			};
 
 			ret = video_write_cci_multiregs16(&cfg->i2c, pclk_divider,
@@ -984,8 +1005,8 @@ static int ov5640_set_fmt(const struct device *dev, struct video_format *fmt)
 
 	/* Set pixel format */
 	struct video_reg16 fmt_params[] = {
-		{0x4300, 0x6f},
-		{0x501f, 0x01},
+		{FORMAT_CTRL00_REG, 0x6f},
+		{ISP_FORMAT_MUX_REG, 0x01},
 	};
 
 	if (fmt->pixelformat == VIDEO_PIX_FMT_YUYV) {
