@@ -74,9 +74,9 @@ struct video_esp32_data {
 	bool is_streaming;
 	struct k_spinlock capture_lock;
 	bool capture_enabled;
-	atomic_t jpeg_rx_error;
+	atomic_t rx_error;
 	/* Private FIFO item used to wake a blocked dequeuer on DMA failure. */
-	struct video_buffer jpeg_error_token;
+	struct video_buffer rx_error_token;
 	struct k_fifo fifo_in;
 	struct k_fifo fifo_out;
 	struct dma_block_config dma_blocks[CONFIG_DMA_ESP32_MAX_DESCRIPTOR_NUM];
@@ -111,21 +111,25 @@ static int video_esp32_reload_dma(struct video_esp32_data *data)
 	return 0;
 }
 
-static void video_esp32_jpeg_fail(struct video_esp32_data *data, int error)
+static void video_esp32_rx_fail(struct video_esp32_data *data, int error)
 {
-	if (atomic_cas(&data->jpeg_rx_error, 0, error)) {
+	if (atomic_cas(&data->rx_error, 0, error)) {
 		cam_hal_stop_streaming(&data->hal);
 		/* Do not return the active buffer until DMA has stopped. */
-		k_fifo_put(&data->fifo_out, &data->jpeg_error_token);
+		k_fifo_put(&data->fifo_out, &data->rx_error_token);
 	}
 }
 
 static void video_esp32_complete_rx(const struct device *dev, struct video_esp32_data *data,
 				    uint32_t channel, int status)
 {
+	const struct video_esp32_config *cfg = data->config;
+	struct video_buffer *completed, *next;
 	bool jpeg = data->video_format.pixelformat == VIDEO_PIX_FMT_JPEG;
+	bool invalid;
+	int ret;
 
-	if (jpeg && atomic_get(&data->jpeg_rx_error)) {
+	if (!data->active_vbuf || atomic_get(&data->rx_error)) {
 		return;
 	}
 
@@ -135,17 +139,9 @@ static void video_esp32_complete_rx(const struct device *dev, struct video_esp32
 	}
 
 	if (status != DMA_STATUS_COMPLETE) {
-		if (jpeg) {
-			video_esp32_jpeg_fail(data, status == -ENOSPC ? -ENOSPC : -EIO);
-		}
+		video_esp32_rx_fail(data, status == -ENOSPC ? -ENOSPC : -EIO);
 		VIDEO_ESP32_RAISE_OUT_SIG_IF_ENABLED(VIDEO_BUF_ERROR)
 		LOG_ERR("DMA error: %d", status);
-		return;
-	}
-
-	if (data->active_vbuf == NULL) {
-		VIDEO_ESP32_RAISE_OUT_SIG_IF_ENABLED(VIDEO_BUF_ERROR)
-		LOG_ERR("No video buffer available. Enqueue some buffers first.");
 		return;
 	}
 
@@ -178,29 +174,37 @@ static void video_esp32_complete_rx(const struct device *dev, struct video_esp32
 		}
 	}
 
-	bool invalid = (jpeg || IS_ENABLED(CONFIG_SOC_SERIES_ESP32S3)) &&
-		       !data->active_vbuf->bytesused;
+	completed = data->active_vbuf;
+	next = k_fifo_get(&data->fifo_in, K_NO_WAIT);
+	if (!next) {
+		/* Pause the receiver when there is no buffer for the next frame. */
+		cam_hal_stop_streaming(&data->hal);
+		ret = dma_stop(cfg->dma_dev, cfg->rx_dma_channel);
+		if (ret) {
+			video_esp32_rx_fail(data, -EIO);
+			VIDEO_ESP32_RAISE_OUT_SIG_IF_ENABLED(VIDEO_BUF_ERROR)
+			return;
+		}
+	}
 
-	k_fifo_put(&data->fifo_out, data->active_vbuf);
+	invalid = (jpeg || IS_ENABLED(CONFIG_SOC_SERIES_ESP32S3)) && !completed->bytesused;
+	data->active_vbuf = next;
+	k_fifo_put(&data->fifo_out, completed);
 	if (invalid) {
 		VIDEO_ESP32_RAISE_OUT_SIG_IF_ENABLED(VIDEO_BUF_ERROR)
 	} else {
 		VIDEO_ESP32_RAISE_OUT_SIG_IF_ENABLED(VIDEO_BUF_DONE)
 	}
-	data->active_vbuf = k_fifo_get(&data->fifo_in, K_NO_WAIT);
-
-	if (data->active_vbuf == NULL) {
-		LOG_WRN("Frame dropped. No buffer available");
-		VIDEO_ESP32_RAISE_OUT_SIG_IF_ENABLED(VIDEO_BUF_ERROR)
+	if (!next) {
 		return;
 	}
-	int ret = video_esp32_reload_dma(data);
 
-	if (!ret && jpeg) {
-		cam_hal_start_streaming(&data->hal);
-	} else if (ret && jpeg) {
-		video_esp32_jpeg_fail(data, ret == -ENOSPC ? -ENOSPC : -EIO);
+	ret = video_esp32_reload_dma(data);
+	if (ret) {
+		video_esp32_rx_fail(data, ret == -ENOSPC ? -ENOSPC : -EIO);
 		VIDEO_ESP32_RAISE_OUT_SIG_IF_ENABLED(VIDEO_BUF_ERROR)
+	} else if (jpeg) {
+		cam_hal_start_streaming(&data->hal);
 	}
 }
 
@@ -271,12 +275,11 @@ static int video_esp32_set_stream(const struct device *dev, bool enable, enum vi
 
 	LOG_DBG("Start streaming");
 
-	if (data->video_format.pixelformat == VIDEO_PIX_FMT_JPEG) {
-		if (!k_fifo_is_empty(&data->fifo_out)) {
-			return -EBUSY;
-		}
-		atomic_set(&data->jpeg_rx_error, 0);
+	if ((data->video_format.pixelformat == VIDEO_PIX_FMT_JPEG ||
+	     atomic_get(&data->rx_error)) && !k_fifo_is_empty(&data->fifo_out)) {
+		return -EBUSY;
 	}
+	atomic_set(&data->rx_error, 0);
 #if defined(CONFIG_SOC_SERIES_ESP32S3)
 	/*
 	 * Apply the requested VSYNC inversion in the GPIO matrix instead
@@ -489,7 +492,23 @@ static int video_esp32_enqueue(const struct device *dev, struct video_buffer *vb
 	}
 	vbuf->line_offset = 0;
 
+	k_spinlock_key_t key = k_spin_lock(&data->capture_lock);
+
 	k_fifo_put(&data->fifo_in, vbuf);
+	if (data->capture_enabled && !data->active_vbuf && !atomic_get(&data->rx_error)) {
+		int ret;
+
+		data->active_vbuf = k_fifo_get(&data->fifo_in, K_NO_WAIT);
+		ret = video_esp32_reload_dma(data);
+		if (ret) {
+			/* The buffer is owned by the driver until stop and dequeue. */
+			video_esp32_rx_fail(data, ret == -ENOSPC ? -ENOSPC : -EIO);
+			VIDEO_ESP32_RAISE_OUT_SIG_IF_ENABLED(VIDEO_BUF_ERROR)
+		} else {
+			cam_hal_start_streaming(&data->hal);
+		}
+	}
+	k_spin_unlock(&data->capture_lock, key);
 
 	return 0;
 }
@@ -523,9 +542,9 @@ static int video_esp32_dequeue(const struct device *dev, struct video_buffer **v
 	struct video_esp32_data *data = dev->data;
 
 	*vbuf = k_fifo_get(&data->fifo_out, timeout);
-	if (*vbuf == &data->jpeg_error_token) {
+	if (*vbuf == &data->rx_error_token) {
 		*vbuf = NULL;
-		return atomic_get(&data->jpeg_rx_error);
+		return atomic_get(&data->rx_error);
 	}
 	LOG_DBG("Dequeue done, vbuf = %p", *vbuf);
 	if (*vbuf == NULL) {
