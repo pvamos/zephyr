@@ -1,0 +1,15 @@
+# Copyright The Zephyr Project Contributors
+# SPDX-License-Identifier: Apache-2.0
+
+common:
+  platform_allow:
+    - native_sim/native/64
+  tags:
+    - video
+    - i2c
+tests:
+  drivers.video.ov5640.no_xclk: {}
+  drivers.video.ov5640.xclk20:
+    extra_args: EXTRA_DTC_OVERLAY_FILE=xclk.overlay
+  drivers.video.ov5640.xclk24:
+    extra_args: EXTRA_DTC_OVERLAY_FILE="xclk.overlay;xclk24.overlay"

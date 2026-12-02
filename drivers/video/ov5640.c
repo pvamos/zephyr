@@ -181,6 +181,7 @@ enum ov5640_frame_rate {
 
 struct ov5640_config {
 	struct i2c_dt_spec i2c;
+	uint32_t xclk_hz;
 #if DT_ANY_INST_HAS_PROP_STATUS_OKAY(reset_gpios)
 	struct gpio_dt_spec reset_gpio;
 #endif
@@ -240,7 +241,7 @@ struct ov5640_data {
 	struct video_ctrl ctrls[OV5640_CTRL_COUNT];
 	struct video_format fmt;
 	bool format_dirty;
-	uint16_t cur_frmrate;
+	struct video_frmival cur_frmival;
 	const struct ov5640_mode_config *cur_mode;
 };
 
@@ -590,14 +591,10 @@ static const struct video_reg16 vga_res_params[] = {
 	{TIMING_X_INC, 49}, {TIMING_Y_INC, 49},
 };
 
-/*
- * Full-sensor non-binned DVP timing for 2592x1944 JPEG.
- * Geometry follows the OV5640 DVP timing in the Linux driver.
- */
-/*
- * Full-array readout. The 2844 by 1968 timing totals for QSXGA are also
- * described in NXP application note AN13573, section 5.5.1.
- */
+/* Full-array DVP timing, NXP AN13573 section 5.5.1. */
+#define JPEG_5MP_HTS 2844U
+#define JPEG_5MP_VTS 1968U
+
 static const struct video_reg16 jpeg_5mp_res_params[] = {
 	OV5640_REG16_DATA16_BE(TIMING_HS, 0),
 	OV5640_REG16_DATA16_BE(TIMING_VS, 0),
@@ -605,8 +602,8 @@ static const struct video_reg16 jpeg_5mp_res_params[] = {
 	OV5640_REG16_DATA16_BE(TIMING_VH, 1951),
 	OV5640_REG16_DATA16_BE(TIMING_DVPHO, 2592),
 	OV5640_REG16_DATA16_BE(TIMING_DVPVO, 1944),
-	OV5640_REG16_DATA16_BE(TIMING_HTS, 2844),
-	OV5640_REG16_DATA16_BE(TIMING_VTS, 1968),
+	OV5640_REG16_DATA16_BE(TIMING_HTS, JPEG_5MP_HTS),
+	OV5640_REG16_DATA16_BE(TIMING_VTS, JPEG_5MP_VTS),
 	OV5640_REG16_DATA16_BE(TIMING_HOFFSET, 16),
 	OV5640_REG16_DATA16_BE(TIMING_VOFFSET, 4),
 	{TIMING_X_INC, 0x11},
@@ -618,8 +615,15 @@ static const struct video_reg16 jpeg_5mp_res_params[] = {
 	{ISP_CTRL01_REG, 0x83},
 };
 
-static const struct ov5640_frmrate_config dvp_jpeg_frmrate_params[] = {
-	{15, 0x41, 0x60, 24000000}, {30, 0x41, 0x60, 24000000}, {60, 0x41, 0x60, 24000000}};
+/*
+ * In this 8-bit mode SCLK = XVCLK * 96 / (3 * 4 * 2 * 2 * 2) = XVCLK.
+ * The divisors are the PLL predivider, system divider, PLL root divider,
+ * 8-bit clock divider and SCLK root divider (OV5640 clock tree).
+ */
+static const struct ov5640_frmrate_config dvp_jpeg_clock = {
+	.pllCtrl1 = 0x41,
+	.pllCtrl2 = 0x60,
+};
 
 static const struct video_reg16 hd_res_params[] = {
 	OV5640_REG16_DATA16_BE(TIMING_HS, 0),
@@ -725,9 +729,7 @@ static const struct ov5640_mode_config dvp_modes[] = {
 		.height = 1944,
 		.array_size_res_params = ARRAY_SIZE(jpeg_5mp_res_params),
 		.res_params = jpeg_5mp_res_params,
-		.frmrate_config = dvp_jpeg_frmrate_params,
-		.max_frmrate = OV5640_15_FPS,
-		.def_frmrate = OV5640_15_FPS,
+		.frmrate_config = &dvp_jpeg_clock,
 	}};
 
 #define OV5640_VIDEO_FORMAT_CAP(width, height, format)                                             \
@@ -790,34 +792,50 @@ static int ov5640_set_fmt_dvp(const struct ov5640_config *cfg)
 	return 0;
 }
 
+static struct video_frmival ov5640_jpeg_interval(const struct ov5640_config *cfg)
+{
+	uint32_t ticks = JPEG_5MP_HTS * JPEG_5MP_VTS;
+	uint32_t divisor = sys_gcd(ticks, cfg->xclk_hz);
+
+	return (struct video_frmival){
+		.numerator = ticks / divisor,
+		.denominator = cfg->xclk_hz / divisor,
+	};
+}
+
 static int ov5640_program_frmival(const struct device *dev, struct video_frmival *frmival)
 {
 	const struct ov5640_config *cfg = dev->config;
 	struct ov5640_data *drv_data = dev->data;
+	const struct ov5640_frmrate_config *clock = drv_data->cur_mode->frmrate_config;
+	struct video_frmival actual;
+	uint32_t pixelrate;
 	int ret;
-	uint8_t i, ind = 0;
-	uint32_t desired_frmrate, best_match = ov5640_frame_rates[ind];
 
-	if (!frmival->numerator || !frmival->denominator || !drv_data->cur_mode) {
-		return -EINVAL;
-	}
+	if (clock == &dvp_jpeg_clock) {
+		actual = ov5640_jpeg_interval(cfg);
+		pixelrate = cfg->xclk_hz;
+	} else {
+		uint32_t desired =
+			DIV_ROUND_CLOSEST((uint64_t)frmival->denominator, frmival->numerator);
+		size_t best = 0;
 
-	desired_frmrate = DIV_ROUND_CLOSEST((uint64_t)frmival->denominator, frmival->numerator);
-
-	/* Find the supported frame rate closest to the desired one */
-	for (i = 0; i < ARRAY_SIZE(ov5640_frame_rates); i++) {
-		if (ov5640_frame_rates[i] <= drv_data->cur_mode->max_frmrate &&
-		    ABS(desired_frmrate, ov5640_frame_rates[i]) <
-			    ABS(desired_frmrate, best_match)) {
-			best_match = ov5640_frame_rates[i];
-			ind = i;
+		for (size_t i = 1; i < ARRAY_SIZE(ov5640_frame_rates); i++) {
+			if (ov5640_frame_rates[i] <= drv_data->cur_mode->max_frmrate &&
+			    ABS(desired, ov5640_frame_rates[i]) <
+				    ABS(desired, ov5640_frame_rates[best])) {
+				best = i;
+			}
 		}
+
+		clock = &clock[best];
+		actual = (struct video_frmival){.numerator = 1, .denominator = clock->frmrate};
+		pixelrate = clock->pixelrate;
 	}
 
-	struct video_reg16 frmrate_params[] = {
-		{SC_PLL_CTRL1_REG, drv_data->cur_mode->frmrate_config[ind].pllCtrl1},
-		{SC_PLL_CTRL2_REG, drv_data->cur_mode->frmrate_config[ind].pllCtrl2},
-		{PCLK_PERIOD_REG, 0x0a}};
+	struct video_reg16 frmrate_params[] = {{SC_PLL_CTRL1_REG, clock->pllCtrl1},
+					       {SC_PLL_CTRL2_REG, clock->pllCtrl2},
+					       {PCLK_PERIOD_REG, 0x0a}};
 
 	ret = video_write_cci_multiregs16(&cfg->i2c, frmrate_params, ARRAY_SIZE(frmrate_params));
 	if (ret) {
@@ -840,14 +858,9 @@ static int ov5640_program_frmival(const struct device *dev, struct video_frmival
 		goto fail;
 	}
 
-	drv_data->cur_frmrate = best_match;
-
-	/* Update pixerate control */
-	drv_data->ctrls[OV5640_CTRL_PIXEL_RATE].val64 =
-		drv_data->cur_mode->frmrate_config[ind].pixelrate;
-
-	frmival->numerator = 1;
-	frmival->denominator = best_match;
+	drv_data->cur_frmival = actual;
+	drv_data->ctrls[OV5640_CTRL_PIXEL_RATE].val64 = pixelrate;
+	*frmival = actual;
 
 	return 0;
 
@@ -863,6 +876,13 @@ static int ov5640_set_frmival(const struct device *dev, struct video_frmival *fr
 
 	if (data->format_dirty) {
 		return -EIO;
+	}
+
+	if (frmival->numerator == 0U || frmival->denominator == 0U) {
+		return -EINVAL;
+	}
+	if (data->cur_frmival.denominator == 0U) {
+		return -ENOTSUP;
 	}
 
 	return ov5640_program_frmival(dev, frmival);
@@ -1579,6 +1599,11 @@ static int ov5640_get_volatile_ctrl(const struct device *dev, uint32_t id)
 	struct video_ctrl *ctrls = drv_data->ctrls;
 
 	switch (id) {
+	case VIDEO_CID_PIXEL_RATE:
+		if (drv_data->format_dirty) {
+			return -EIO;
+		}
+		return ctrls[OV5640_CTRL_PIXEL_RATE].val64 != 0 ? 0 : -ENOTSUP;
 	case VIDEO_CID_AUTOGAIN:
 		val = ov5640_get_gain(dev);
 		if (val < 0) {
@@ -1608,8 +1633,11 @@ static int ov5640_get_frmival(const struct device *dev, struct video_frmival *fr
 		return -EIO;
 	}
 
-	frmival->numerator = 1;
-	frmival->denominator = drv_data->cur_frmrate;
+	if (drv_data->cur_frmival.denominator == 0U) {
+		return -ENOTSUP;
+	}
+
+	*frmival = drv_data->cur_frmival;
 
 	return 0;
 }
@@ -1633,6 +1661,20 @@ static int ov5640_enum_frmival(const struct device *dev, struct video_frmival_en
 
 	if (video_format_caps_index(fmts, fie->format, &cap_index)) {
 		return -EINVAL;
+	}
+
+	if (fie->format->pixelformat == VIDEO_PIX_FMT_JPEG) {
+		struct video_frmival interval = ov5640_jpeg_interval(dev->config);
+
+		if (fie->index != 0U) {
+			return -EINVAL;
+		}
+		if (interval.denominator == 0U) {
+			return -ENOTSUP;
+		}
+		fie->type = VIDEO_FRMIVAL_TYPE_DISCRETE;
+		fie->discrete = interval;
+		return 0;
 	}
 
 	for (i = 0; i < array_size_modes; i++) {
@@ -1678,6 +1720,16 @@ static int ov5640_init_controls(const struct device *dev)
 		.max64 = csi2_hd_frmrate_params[ARRAY_SIZE(csi2_hd_frmrate_params) - 1].pixelrate,
 		.def64 = csi2_hd_frmrate_params[1].pixelrate,
 	};
+
+	const struct ov5640_config *cfg = dev->config;
+
+	if (ov5640_is_dvp(dev) && cfg->xclk_hz != 0U) {
+		struct video_ctrl_range *range = &ctrls[OV5640_CTRL_PIXEL_RATE].range;
+
+		range->min64 = MIN(range->min64, cfg->xclk_hz);
+		range->max64 = MAX(range->max64, cfg->xclk_hz);
+	}
+	ctrls[OV5640_CTRL_PIXEL_RATE].flags |= VIDEO_CTRL_FLAG_VOLATILE;
 
 	/* JPEG is supported only on the DVP interface; the receiver must support it. */
 	size_t count = ov5640_is_dvp(dev) ? OV5640_CTRL_COUNT : OV5640_CTRL_JPEG_QUALITY;
@@ -1891,6 +1943,10 @@ static int ov5640_init(const struct device *dev)
 #define OV5640_EP_PROP_OR(n, prop, default)                                                        \
 	DT_PROP_OR(DT_CHILD(DT_INST_CHILD(n, port), endpoint), prop, default)
 
+#define OV5640_XCLK_HZ(n)                                                                          \
+	COND_CODE_1(DT_NODE_HAS_COMPAT(DT_INST_CLOCKS_CTLR(n), fixed_clock),                       \
+		    (DT_PROP(DT_INST_CLOCKS_CTLR(n), clock_frequency)), (0))
+
 #define OV5640_INIT(n)                                                                             \
 	static struct ov5640_data ov5640_data_##n = {                                              \
 		.ctrls =                                                                           \
@@ -1940,6 +1996,7 @@ static int ov5640_init(const struct device *dev)
                                                                                                    \
 	static const struct ov5640_config ov5640_cfg_##n = {                                       \
 		.i2c = I2C_DT_SPEC_INST_GET(n),                                                    \
+		.xclk_hz = OV5640_XCLK_HZ(n),                                                      \
 		.bus_type = OV5640_EP_PROP_OR(n, bus_type, VIDEO_BUS_TYPE_CSI2_DPHY),              \
 		.bus_width = OV5640_EP_PROP_OR(n, bus_width, 10),                                  \
 		.data_shift = OV5640_EP_PROP_OR(n, data_shift, 0),                                 \

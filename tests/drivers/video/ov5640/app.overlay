@@ -1,0 +1,22 @@
+/*
+ * Copyright The Zephyr Project Contributors
+ * SPDX-License-Identifier: Apache-2.0
+ */
+
+#include <zephyr/dt-bindings/video/video-interfaces.h>
+
+&i2c0 {
+	status = "okay";
+	ov5640: camera@3c {
+		compatible = "ovti,ov5640";
+		reg = <0x3c>;
+		port {
+			endpoint {
+				remote-endpoint-label = "application";
+				bus-type = <VIDEO_BUS_TYPE_PARALLEL>;
+				bus-width = <8>;
+				data-shift = <2>;
+			};
+		};
+	};
+};
