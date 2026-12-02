@@ -270,6 +270,10 @@ Libraries / Subsystems
 
 * Video
 
+  * The OV5640 can produce 2592 by 1944 JPEG photographs over its parallel interface.
+    The ESP32-S3 receiver returns the compressed payload length in the video buffer.
+    Applications can select JPEG quality and use automatic or manual photographic controls.
+
   * Controls can be buttons (:c:enumerator:`VIDEO_CTRL_TYPE_BUTTON`): command-like controls that
     hold no value, such as a reset or a one-shot capture trigger, for which the driver is called on
     each write. :c:macro:`VIDEO_CTRL_FLAG_EXECUTE_ON_WRITE` makes a control with a value, such as
