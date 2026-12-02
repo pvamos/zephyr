@@ -613,14 +613,18 @@ static int video_esp32_flush(const struct device *dev, bool cancel)
 
 			k_spin_unlock(&data->capture_lock, key);
 
+			/*
+			 * A stopped stream may retain an error for its queued
+			 * error token. Do not apply it to a new idle queue.
+			 */
+			if (!enabled) {
+				return pending ? -EBUSY : 0;
+			}
 			if (error) {
 				return error;
 			}
 			if (!pending) {
 				break;
-			}
-			if (!enabled) {
-				return -EBUSY;
 			}
 
 			k_sleep(K_MSEC(1));
