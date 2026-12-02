@@ -167,4 +167,189 @@ ZTEST(ov5640_timing, test_fixed_jpeg_interval)
 	zassert_equal(rate.val64, 48000000);
 }
 
+ZTEST(ov5640_timing, test_jpeg_raw_mode_transitions)
+{
+	const struct device *dev = DEVICE_DT_GET(SENSOR);
+	struct video_format raw = {.type = VIDEO_BUF_TYPE_OUTPUT,
+				   .width = 160,
+				   .height = 120,
+				   .pixelformat = VIDEO_PIX_FMT_RGB565};
+	struct video_format jpeg = {.type = VIDEO_BUF_TYPE_OUTPUT,
+				    .width = 2592,
+				    .height = 1944,
+				    .pixelformat = VIDEO_PIX_FMT_JPEG};
+	struct video_format out = {.type = VIDEO_BUF_TYPE_OUTPUT};
+
+	zassert_ok(video_set_format(dev, &raw));
+	for (int i = 0; i < 2; i++) {
+		zassert_ok(video_set_format(dev, &jpeg));
+		zassert_ok(video_get_format(dev, &out));
+		zassert_equal(out.pixelformat, VIDEO_PIX_FMT_JPEG);
+		zassert_equal(out.width, 2592);
+		zassert_equal(out.height, 1944);
+		zassert_equal(regs[0x3821] & BIT(5), BIT(5));
+		zassert_equal(regs[0x4300], 0x30);
+		zassert_equal(regs[0x4713], 0x02);
+		zassert_equal(regs[0x3814], 0x11);
+		zassert_equal(regs[0x3815], 0x11);
+
+		zassert_ok(video_set_format(dev, &raw));
+		zassert_ok(video_get_format(dev, &out));
+		zassert_equal(out.pixelformat, VIDEO_PIX_FMT_RGB565);
+		zassert_equal(out.width, 160);
+		zassert_equal(out.height, 120);
+		zassert_equal(regs[0x3821] & BIT(5), 0);
+		zassert_equal(regs[0x4300], 0x6f);
+		zassert_equal(regs[0x4713], 0x04);
+		zassert_equal(regs[0x3814], 0x31);
+		zassert_equal(regs[0x3815], 0x31);
+	}
+}
+
+ZTEST(ov5640_timing, test_partial_mode_change_requires_format_replay)
+{
+	const struct device *dev = DEVICE_DT_GET(SENSOR);
+	struct video_format raw = {.type = VIDEO_BUF_TYPE_OUTPUT,
+				   .width = 160,
+				   .height = 120,
+				   .pixelformat = VIDEO_PIX_FMT_RGB565};
+	struct video_format jpeg = {.type = VIDEO_BUF_TYPE_OUTPUT,
+				    .width = 2592,
+				    .height = 1944,
+				    .pixelformat = VIDEO_PIX_FMT_JPEG};
+	struct video_format out = {.type = VIDEO_BUF_TYPE_OUTPUT};
+	struct video_frmival rate = {0};
+
+	zassert_ok(video_set_format(dev, &raw));
+
+	/* Fail late in JPEG mode programming, after the PLL has been updated. */
+	reject_write = 0x4407;
+	rejected = writes_after_error = 0;
+	zassert_equal(video_set_format(dev, &jpeg), -EIO);
+	zassert_true(rejected > 0);
+	zassert_equal(writes_after_error, 0);
+	zassert_equal(video_get_format(dev, &out), -EIO);
+	zassert_equal(video_get_frmival(dev, &rate), -EIO);
+	zassert_equal(video_stream_start(dev, VIDEO_BUF_TYPE_OUTPUT), -EIO);
+	reject_write = 0;
+	zassert_ok(video_set_format(dev, &raw));
+	zassert_equal(regs[0x3821] & BIT(5), 0);
+	zassert_ok(video_get_format(dev, &out));
+	zassert_equal(out.pixelformat, VIDEO_PIX_FMT_RGB565);
+
+	zassert_ok(video_set_format(dev, &jpeg));
+
+	/* Fail while restoring uncompressed output from JPEG mode. */
+	reject_write = 0x4520;
+	rejected = writes_after_error = 0;
+	zassert_equal(video_set_format(dev, &raw), -EIO);
+	zassert_true(rejected > 0);
+	zassert_equal(writes_after_error, 0);
+	zassert_equal(video_get_format(dev, &out), -EIO);
+	zassert_equal(video_get_frmival(dev, &rate), -EIO);
+	zassert_equal(video_stream_start(dev, VIDEO_BUF_TYPE_OUTPUT), -EIO);
+	reject_write = 0;
+	zassert_ok(video_set_format(dev, &raw));
+	zassert_ok(video_get_format(dev, &out));
+	zassert_equal(out.pixelformat, VIDEO_PIX_FMT_RGB565);
+	zassert_equal(regs[0x3821] & BIT(5), 0);
+	zassert_ok(video_get_frmival(dev, &rate));
+	zassert_equal(rate.denominator, 30);
+	zassert_ok(video_stream_start(dev, VIDEO_BUF_TYPE_OUTPUT));
+	zassert_ok(video_stream_stop(dev, VIDEO_BUF_TYPE_OUTPUT));
+}
+
+ZTEST(ov5640_timing, test_jpeg_quality_and_format_rejection)
+{
+	const struct device *dev = DEVICE_DT_GET(SENSOR);
+	struct video_format raw = {.type = VIDEO_BUF_TYPE_OUTPUT,
+				   .width = 160,
+				   .height = 120,
+				   .pixelformat = VIDEO_PIX_FMT_RGB565};
+	struct video_format jpeg = {.type = VIDEO_BUF_TYPE_OUTPUT,
+				    .width = 2592,
+				    .height = 1944,
+				    .pixelformat = VIDEO_PIX_FMT_JPEG};
+	struct video_format invalid = jpeg;
+	struct video_format out = {.type = VIDEO_BUF_TYPE_OUTPUT};
+	struct video_control quality = {.id = VIDEO_CID_JPEG_COMPRESSION_QUALITY};
+
+	zassert_ok(video_set_format(dev, &raw));
+	quality.val = 100;
+	zassert_ok(video_set_ctrl(dev, &quality));
+	zassert_ok(video_set_format(dev, &jpeg));
+	zassert_equal(regs[0x4407] & 0x3f, 0);
+
+	quality.val = 1;
+	zassert_ok(video_set_ctrl(dev, &quality));
+	zassert_equal(regs[0x4407] & 0x3f, 63);
+	zassert_ok(video_get_ctrl(dev, &quality));
+	zassert_equal(quality.val, 1);
+
+	quality.val = 101;
+	zassert_equal(video_set_ctrl(dev, &quality), -ERANGE);
+	zassert_equal(regs[0x4407] & 0x3f, 63);
+
+	invalid.width = 640;
+	invalid.height = 480;
+	zassert_equal(video_set_format(dev, &invalid), -ENOTSUP);
+	zassert_ok(video_get_format(dev, &out));
+	zassert_equal(out.pixelformat, VIDEO_PIX_FMT_JPEG);
+	zassert_equal(out.width, 2592);
+	zassert_equal(out.height, 1944);
+
+	zassert_ok(video_set_format(dev, &raw));
+	zassert_ok(video_set_format(dev, &jpeg));
+	zassert_equal(regs[0x4407] & 0x3f, 63);
+
+	quality.val = 81;
+	zassert_ok(video_set_ctrl(dev, &quality));
+	zassert_ok(video_set_format(dev, &raw));
+}
+
+ZTEST(ov5640_timing, test_manual_exposure_clamped_on_mode_change)
+{
+	const struct device *dev = DEVICE_DT_GET(SENSOR);
+	struct video_format jpeg = {.type = VIDEO_BUF_TYPE_OUTPUT,
+				    .width = 2592,
+				    .height = 1944,
+				    .pixelformat = VIDEO_PIX_FMT_JPEG};
+	struct video_format raw = {.type = VIDEO_BUF_TYPE_OUTPUT,
+				   .width = 160,
+				   .height = 120,
+				   .pixelformat = VIDEO_PIX_FMT_RGB565};
+	struct video_control automatic = {.id = VIDEO_CID_EXPOSURE_AUTO,
+					  .val = VIDEO_EXPOSURE_AUTO};
+	struct video_control exposure = {.id = VIDEO_CID_EXPOSURE, .val = 1500};
+
+	zassert_ok(video_set_format(dev, &jpeg));
+	zassert_ok(video_set_ctrl(dev, &automatic));
+
+	/* Supply a valid auto-exposure sample for the auto-to-manual transition. */
+	regs[0x3500] = 0;
+	regs[0x3501] = 0x0a;
+	regs[0x3502] = 0;
+	automatic.val = VIDEO_EXPOSURE_MANUAL;
+	zassert_ok(video_set_ctrl(dev, &automatic));
+	zassert_equal(regs[0x3503] & BIT(0), BIT(0));
+
+	zassert_ok(video_set_ctrl(dev, &exposure));
+	zassert_equal(sys_get_be16(&regs[0x3501]), 1500U << 4);
+
+	/* QQVGA VTS is 998 lines; leave the required four-line margin. */
+	zassert_ok(video_set_format(dev, &raw));
+	zassert_ok(video_get_ctrl(dev, &exposure));
+	zassert_equal(exposure.val, 994);
+	zassert_equal(sys_get_be16(&regs[0x3501]), 994U << 4);
+	zassert_equal(regs[0x3503] & BIT(0), BIT(0));
+
+	exposure.val = 995;
+	zassert_equal(video_set_ctrl(dev, &exposure), -ERANGE);
+	zassert_equal(sys_get_be16(&regs[0x3501]), 994U << 4);
+
+	automatic.val = VIDEO_EXPOSURE_AUTO;
+	zassert_ok(video_set_ctrl(dev, &automatic));
+	zassert_equal(regs[0x3503] & BIT(0), 0);
+}
+
 ZTEST_SUITE(ov5640_timing, NULL, NULL, NULL, NULL, NULL);
