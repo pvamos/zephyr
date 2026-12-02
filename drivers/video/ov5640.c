@@ -992,8 +992,8 @@ static int ov5640_set_fmt(const struct device *dev, struct video_format *fmt)
 	const struct ov5640_config *cfg = dev->config;
 	int ret;
 	size_t i, cap_index;
-	bool restore_raw = drv_data->fmt.pixelformat == VIDEO_PIX_FMT_JPEG ||
-			   drv_data->format_dirty;
+	bool restore_raw =
+		drv_data->fmt.pixelformat == VIDEO_PIX_FMT_JPEG || drv_data->format_dirty;
 	struct video_frmival def_frmival;
 	const struct video_format_cap *fmts;
 	const struct ov5640_mode_config *modes;
