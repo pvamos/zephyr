@@ -8,6 +8,12 @@
 #define DT_DRV_COMPAT espressif_esp32_lcd_cam_dvp
 
 #include <hal/gdma_channel.h>
+#include <esp_memory_utils.h>
+#if defined(CONFIG_SOC_SERIES_ESP32S3)
+#include <soc/gpio_reg.h>
+#include <soc/gpio_struct.h>
+#include <soc/gpio_sig_map.h>
+#endif
 #include <zephyr/device.h>
 #include <zephyr/drivers/clock_control/esp32_clock_control.h>
 #include <zephyr/drivers/dma.h>
@@ -24,7 +30,8 @@
 
 LOG_MODULE_REGISTER(video_esp32_lcd_cam, CONFIG_VIDEO_LOG_LEVEL);
 
-#define VIDEO_ESP32_DMA_BUFFER_MAX_SIZE 4095
+/* Match the GDMA descriptor limit and RX reload alignment. */
+#define VIDEO_ESP32_DMA_BUFFER_MAX_SIZE 4092
 #define VIDEO_ESP32_VSYNC_MASK          0x04
 
 #ifdef CONFIG_POLL
@@ -140,6 +147,7 @@ static int video_esp32_set_stream(const struct device *dev, bool enable, enum vi
 	struct dma_config dma_cfg = {0};
 	struct dma_block_config *dma_block_iter = data->dma_blocks;
 	uint32_t buffer_size = 0;
+	uint32_t block_size = VIDEO_ESP32_DMA_BUFFER_MAX_SIZE;
 	int error = 0;
 
 	if (!enable) {
@@ -169,6 +177,18 @@ static int video_esp32_set_stream(const struct device *dev, bool enable, enum vi
 
 	LOG_DBG("Start streaming");
 
+#if defined(CONFIG_SOC_SERIES_ESP32S3)
+	/*
+	 * Apply the requested VSYNC inversion in the GPIO matrix instead
+	 * of LCD_CAM to preserve frame-boundary detection. Keep the
+	 * input routing selected by pinctrl.
+	 */
+	if (cfg->invert_vsync) {
+		GPIO.func_in_sel_cfg[CAM_V_SYNC_IDX].val |= GPIO_FUNC0_IN_INV_SEL_M;
+		cam_ll_enable_invert_vsync(data->hal.hw, false);
+	}
+#endif
+
 	error = dma_get_status(cfg->dma_dev, cfg->rx_dma_channel, &dma_status);
 	if (error) {
 		LOG_ERR("Unable to get Rx status (%d)", error);
@@ -187,23 +207,33 @@ static int video_esp32_set_stream(const struct device *dev, bool enable, enum vi
 	}
 
 	buffer_size = data->active_vbuf->bytesused;
+#if defined(CONFIG_SOC_SERIES_ESP32S3) && defined(CONFIG_SOC_FAMILY_ESPRESSIF_SPIRAM)
+	if (esp_ptr_dma_ext_capable(data->active_vbuf->buffer)) {
+		if (((uintptr_t)data->active_vbuf->buffer | buffer_size) & 63U) {
+			return -EINVAL;
+		}
+		block_size = ROUND_DOWN(VIDEO_ESP32_DMA_BUFFER_MAX_SIZE, 64U);
+		dma_cfg.source_burst_length = 64;
+		dma_cfg.dest_burst_length = 64;
+	}
+#endif
 	memset(data->dma_blocks, 0, sizeof(data->dma_blocks));
 	for (int i = 0; i < CONFIG_DMA_ESP32_MAX_DESCRIPTOR_NUM; ++i) {
 		dma_block_iter->dest_address =
-			(uint32_t)data->active_vbuf->buffer + (i * VIDEO_ESP32_DMA_BUFFER_MAX_SIZE);
-		if (buffer_size < VIDEO_ESP32_DMA_BUFFER_MAX_SIZE) {
+			(uint32_t)data->active_vbuf->buffer + (i * block_size);
+		if (buffer_size <= block_size) {
 			dma_block_iter->block_size = buffer_size;
 			dma_block_iter->next_block = NULL;
 			dma_cfg.block_count = i + 1;
 			break;
 		}
-		dma_block_iter->block_size = VIDEO_ESP32_DMA_BUFFER_MAX_SIZE;
+		dma_block_iter->block_size = block_size;
 		dma_block_iter->next_block = dma_block_iter + 1;
 		dma_block_iter++;
-		buffer_size -= VIDEO_ESP32_DMA_BUFFER_MAX_SIZE;
+		buffer_size -= block_size;
 	}
 
-	if (dma_block_iter->next_block) {
+	if (dma_cfg.block_count == 0) {
 		LOG_ERR("Not enough descriptors available. Increase "
 			"CONFIG_DMA_ESP32_MAX_DESCRIPTOR_NUM");
 		return -ENOBUFS;
