@@ -605,7 +605,24 @@ static int video_esp32_flush(const struct device *dev, bool cancel)
 			VIDEO_ESP32_RAISE_OUT_SIG_IF_ENABLED(VIDEO_BUF_ABORTED)
 		}
 	} else {
-		while (!k_fifo_is_empty(&data->fifo_in)) {
+		for (;;) {
+			k_spinlock_key_t key = k_spin_lock(&data->capture_lock);
+			int error = atomic_get(&data->rx_error);
+			bool pending = data->active_vbuf || !k_fifo_is_empty(&data->fifo_in);
+			bool enabled = data->capture_enabled;
+
+			k_spin_unlock(&data->capture_lock, key);
+
+			if (error) {
+				return error;
+			}
+			if (!pending) {
+				break;
+			}
+			if (!enabled) {
+				return -EBUSY;
+			}
+
 			k_sleep(K_MSEC(1));
 		}
 	}
