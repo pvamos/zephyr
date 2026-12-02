@@ -8,6 +8,13 @@ compatible: "ovti,ov5640"
 include: i2c-device.yaml
 
 properties:
+  clocks:
+    description: |
+      External input clock (XVCLK). A fixed-clock provider
+      allows the driver to report the sensor frame interval and pixel rate
+      for full-resolution parallel JPEG. The clock must already be running
+      when the sensor initializes.
+
   reset-gpios:
     type: phandle-array
     description: |
