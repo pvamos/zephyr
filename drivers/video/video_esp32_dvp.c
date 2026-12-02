@@ -36,6 +36,11 @@ LOG_MODULE_REGISTER(video_esp32_lcd_cam, CONFIG_VIDEO_LOG_LEVEL);
 #define VIDEO_ESP32_DMA_BUFFER_MAX_SIZE 4092
 #define VIDEO_ESP32_VSYNC_MASK          0x04
 
+/* Temporary experimental build knob; not a public API or final fix. */
+#ifndef OV5640_STARTUP_DIAG_DELAY_MS
+#define OV5640_STARTUP_DIAG_DELAY_MS 1200
+#endif
+
 #ifdef CONFIG_POLL
 #define VIDEO_ESP32_RAISE_OUT_SIG_IF_ENABLED(result)                                               \
 	if (data->signal_out) {                                                                    \
@@ -371,7 +376,12 @@ static int video_esp32_set_stream(const struct device *dev, bool enable, enum vi
 		goto stop_dma;
 	}
 
-	cam_hal_start_streaming(&data->hal);
+	/* Diagnostic only: allow a running JPEG source to stabilize before
+	 * enabling LCD_CAM. Keep the existing raw start order.
+	 */
+	if (data->video_format.pixelformat != VIDEO_PIX_FMT_JPEG) {
+		cam_hal_start_streaming(&data->hal);
+	}
 
 	error = video_stream_start(cfg->source_dev, type);
 	if (error) {
@@ -381,6 +391,11 @@ static int video_esp32_set_stream(const struct device *dev, bool enable, enum vi
 			LOG_ERR("Failed to stop source device %s (%d)", cfg->source_dev->name, ret);
 		}
 		goto stop_dma;
+	}
+
+	if (data->video_format.pixelformat == VIDEO_PIX_FMT_JPEG) {
+		k_msleep(OV5640_STARTUP_DIAG_DELAY_MS);
+		cam_hal_start_streaming(&data->hal);
 	}
 
 	return 0;
