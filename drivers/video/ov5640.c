@@ -239,6 +239,7 @@ enum ov5640_ctrl_idx {
 struct ov5640_data {
 	struct video_ctrl ctrls[OV5640_CTRL_COUNT];
 	struct video_format fmt;
+	bool format_dirty;
 	uint16_t cur_frmrate;
 	const struct ov5640_mode_config *cur_mode;
 };
@@ -991,7 +992,8 @@ static int ov5640_set_fmt(const struct device *dev, struct video_format *fmt)
 	const struct ov5640_config *cfg = dev->config;
 	int ret;
 	size_t i, cap_index;
-	bool was_jpeg = drv_data->fmt.pixelformat == VIDEO_PIX_FMT_JPEG;
+	bool restore_raw = drv_data->fmt.pixelformat == VIDEO_PIX_FMT_JPEG ||
+			   drv_data->format_dirty;
 	struct video_frmival def_frmival;
 	const struct video_format_cap *fmts;
 	const struct ov5640_mode_config *modes;
@@ -1014,11 +1016,14 @@ static int ov5640_set_fmt(const struct device *dev, struct video_format *fmt)
 	}
 
 	/* Pitch and size are receiver metadata, not sensor mode parameters. */
-	if (drv_data->fmt.pixelformat == fmt->pixelformat && drv_data->fmt.width == fmt->width &&
-	    drv_data->fmt.height == fmt->height) {
+	if (!drv_data->format_dirty && drv_data->fmt.pixelformat == fmt->pixelformat &&
+	    drv_data->fmt.width == fmt->width && drv_data->fmt.height == fmt->height) {
 		drv_data->fmt = *fmt;
 		return 0;
 	}
+
+	/* A partial register update invalidates the previously cached format. */
+	drv_data->format_dirty = true;
 
 	/* Set resolution */
 	for (i = 0; i < array_size_modes; i++) {
@@ -1099,7 +1104,7 @@ static int ov5640_set_fmt(const struct device *dev, struct video_format *fmt)
 	}
 	if (fmt->pixelformat == VIDEO_PIX_FMT_JPEG) {
 		ret = ov5640_set_fmt_jpeg(dev);
-	} else if (was_jpeg && ov5640_is_dvp(dev)) {
+	} else if (restore_raw && ov5640_is_dvp(dev)) {
 		ret = ov5640_restore_dvp_rgb(dev);
 	}
 	if (ret) {
@@ -1112,12 +1117,17 @@ static int ov5640_set_fmt(const struct device *dev, struct video_format *fmt)
 	}
 
 	drv_data->fmt = *fmt;
+	drv_data->format_dirty = false;
 	return 0;
 }
 
 static int ov5640_get_fmt(const struct device *dev, struct video_format *fmt)
 {
 	struct ov5640_data *drv_data = dev->data;
+
+	if (drv_data->format_dirty) {
+		return -EIO;
+	}
 
 	*fmt = drv_data->fmt;
 
@@ -1133,6 +1143,11 @@ static int ov5640_get_caps(const struct device *dev, struct video_caps *caps)
 static int ov5640_set_stream(const struct device *dev, bool enable, enum video_buf_type type)
 {
 	const struct ov5640_config *cfg = dev->config;
+	struct ov5640_data *data = dev->data;
+
+	if (enable && data->format_dirty) {
+		return -EIO;
+	}
 
 	if (!ov5640_is_dvp(dev)) {
 		/* Power up / down MIPI PHY HS Tx & LP Rx in 2 data lanes mode */
@@ -1565,6 +1580,10 @@ static int ov5640_get_volatile_ctrl(const struct device *dev, uint32_t id)
 static int ov5640_get_frmival(const struct device *dev, struct video_frmival *frmival)
 {
 	struct ov5640_data *drv_data = dev->data;
+
+	if (drv_data->format_dirty) {
+		return -EIO;
+	}
 
 	frmival->numerator = 1;
 	frmival->denominator = drv_data->cur_frmrate;
