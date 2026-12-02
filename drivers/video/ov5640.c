@@ -56,6 +56,16 @@ LOG_MODULE_REGISTER(video_ov5640, CONFIG_VIDEO_LOG_LEVEL);
 #define SYS_ROOT_DIV_REG 0x3108
 #define PCLK_PERIOD_REG  0x4837
 
+#define TIMING_PCLK_DIV_REG  0x3824
+#define FORMAT_CTRL00_REG    0x4300
+#define JPEG_CTRL07_REG      0x4407
+#define JPEG_ORIENTATION_REG 0x4514
+#define REG4520              0x4520
+#define VFIFO_CTRL0C_REG     0x460c
+#define JPG_MODE_SELECT_REG  0x4713
+#define DVP_CTRL1C_REG       0x471c
+#define ISP_FORMAT_MUX_REG   0x501f
+
 #define TIMING_HS      0x3800
 #define TIMING_VS      0x3802
 #define TIMING_HW      0x3804
@@ -69,6 +79,11 @@ LOG_MODULE_REGISTER(video_ov5640, CONFIG_VIDEO_LOG_LEVEL);
 #define TIMING_X_INC   0x3814
 #define TIMING_Y_INC   0x3815
 
+#define AEC_PK_EXPOSURE  0x3500
+#define AWB_R_GAIN       0x3400
+#define AWB_G_GAIN       0x3402
+#define AWB_B_GAIN       0x3404
+#define AWB_MANUAL       0x3406
 #define AEC_PK_REAL_GAIN 0x350a
 #define AEC_PK_MANUAL    0x3503
 #define AEC_CTRL00_REG   0x3a00
@@ -175,6 +190,12 @@ enum ov5640_ctrl_idx {
 	/* Gain auto-cluster: these two controls must stay adjacent, in this order */
 	OV5640_CTRL_AUTO_GAIN,
 	OV5640_CTRL_GAIN,
+	/* Exposure and white balance auto-clusters must also stay adjacent. */
+	OV5640_CTRL_AUTO_EXPOSURE,
+	OV5640_CTRL_EXPOSURE,
+	OV5640_CTRL_AUTO_WB,
+	OV5640_CTRL_RED_BALANCE,
+	OV5640_CTRL_BLUE_BALANCE,
 	OV5640_CTRL_BRIGHTNESS,
 	OV5640_CTRL_CONTRAST,
 	OV5640_CTRL_HUE,
@@ -235,7 +256,7 @@ static const struct video_reg16 init_params_common[] = {
 	{0x302d, 0x60},
 	{0x3620, 0x52},
 	{0x371b, 0x20},
-	{0x471c, 0x50},
+	{DVP_CTRL1C_REG, 0x50},
 	{0x3a13, 0x43},
 	{0x3a18, 0x00},
 	{0x3a19, 0x7c},
@@ -446,8 +467,8 @@ static const struct video_reg16 init_params_dvp[] = {
 	{0x3a15, 0xc4},
 	{IO_MIPI_CTRL00_REG, 0x58},
 	{SYSTEM_CONTROL1_REG, 0x00},
-	{0x4713, 0x04},
-	{0x4407, 0x04},
+	{JPG_MODE_SELECT_REG, 0x04},
+	{JPEG_CTRL07_REG, 0x04},
 	{0x460b, 0x35},
 	{0x3406, 0x01},
 	{0x3400, 0x06},
@@ -557,15 +578,17 @@ static const struct video_reg16 jpeg_5mp_res_params[] = {
 	OV5640_REG16_DATA16_BE(TIMING_VTS, 1968),
 	OV5640_REG16_DATA16_BE(TIMING_HOFFSET, 16),
 	OV5640_REG16_DATA16_BE(TIMING_VOFFSET, 4),
-	{TIMING_X_INC, 0x11}, {TIMING_Y_INC, 0x11},
-	{TIMING_TC_REG20_REG, 0x40}, {TIMING_TC_REG21_REG, 0x06},
-	{0x4514, 0xbb}, {0x4520, 0x10},
+	{TIMING_X_INC, 0x11},
+	{TIMING_Y_INC, 0x11},
+	{TIMING_TC_REG20_REG, 0x40},
+	{TIMING_TC_REG21_REG, 0x06},
+	{JPEG_ORIENTATION_REG, 0xbb},
+	{REG4520, 0x10},
 	{ISP_CTRL01_REG, 0x83},
 };
 
 static const struct ov5640_frmrate_config dvp_jpeg_frmrate_params[] = {
-	{15, 0x41, 0x60, 24000000}, {30, 0x41, 0x60, 24000000},
-	{60, 0x41, 0x60, 24000000}};
+	{15, 0x41, 0x60, 24000000}, {30, 0x41, 0x60, 24000000}, {60, 0x41, 0x60, 24000000}};
 
 static const struct video_reg16 hd_res_params[] = {
 	OV5640_REG16_DATA16_BE(TIMING_HS, 0),
@@ -631,7 +654,8 @@ static const struct ov5640_mode_config csi2_modes[] = {
 		.def_frmrate = OV5640_30_FPS,
 	}};
 
-static const int ov5640_frame_rates[] = {OV5640_60_FPS, OV5640_30_FPS, OV5640_15_FPS};
+/* Keep indices aligned with the per-mode PLL configuration tables. */
+static const int ov5640_frame_rates[] = {OV5640_15_FPS, OV5640_30_FPS, OV5640_60_FPS};
 
 static const struct ov5640_frmrate_config dvp_frmrate_params[] = {
 	/* TODO - pixelrate value to be measured and fixed in DVP mode */
@@ -743,7 +767,11 @@ static int ov5640_set_frmival(const struct device *dev, struct video_frmival *fr
 	uint8_t i, ind = 0;
 	uint32_t desired_frmrate, best_match = ov5640_frame_rates[ind];
 
-	desired_frmrate = DIV_ROUND_CLOSEST(frmival->denominator, frmival->numerator);
+	if (!frmival->numerator || !frmival->denominator || !drv_data->cur_mode) {
+		return -EINVAL;
+	}
+
+	desired_frmrate = DIV_ROUND_CLOSEST((uint64_t)frmival->denominator, frmival->numerator);
 
 	/* Find the supported frame rate closest to the desired one */
 	for (i = 0; i < ARRAY_SIZE(ov5640_frame_rates); i++) {
@@ -795,7 +823,7 @@ static int ov5640_set_jpeg_quality(const struct device *dev, int quality)
 	const struct ov5640_config *cfg = dev->config;
 	uint8_t qs = DIV_ROUND_CLOSEST((100 - quality) * 63, 99);
 
-	return video_write_cci_reg(&cfg->i2c, OV5640_REG8(0x4407), qs);
+	return video_write_cci_reg(&cfg->i2c, OV5640_REG8(JPEG_CTRL07_REG), qs);
 }
 
 /* Full-sensor non-binned DVP readout orientation. */
@@ -819,9 +847,8 @@ static int ov5640_set_jpeg_orientation(const struct device *dev)
 	 * Non-binned mapping follows OV5640 set_image_options() in
 	 * Espressif esp32-camera.
 	 */
-	return video_write_cci_reg(&cfg->i2c, OV5640_REG8(0x4514),
-				   (reg20 & BIT(1)) ? 0x00 :
-				   ((reg21 & BIT(1)) ? 0xbb : 0x88));
+	return video_write_cci_reg(&cfg->i2c, OV5640_REG8(JPEG_ORIENTATION_REG),
+				   (reg20 & BIT(1)) ? 0x00 : ((reg21 & BIT(1)) ? 0xbb : 0x88));
 }
 
 static int ov5640_set_fmt_jpeg(const struct device *dev)
@@ -829,11 +856,15 @@ static int ov5640_set_fmt_jpeg(const struct device *dev)
 	const struct ov5640_config *cfg = dev->config;
 	struct ov5640_data *drv_data = dev->data;
 	static const struct video_reg16 jpeg_params[] = {
-		{0x501f, 0x00}, {0x4300, 0x30},
-		{SYS_RESET02_REG, 0x00}, {SYS_CLK_ENABLE02_REG, 0xff},
-		{0x471c, 0x50}, {0x4713, 0x02},
+		{ISP_FORMAT_MUX_REG, 0x00},
+		{FORMAT_CTRL00_REG, 0x30},
+		{SYS_RESET02_REG, 0x00},
+		{SYS_CLK_ENABLE02_REG, 0xff},
+		{DVP_CTRL1C_REG, 0x50},
+		{JPG_MODE_SELECT_REG, 0x02},
 		/* Conservative DVP JPEG pixel-clock divider. */
-		{0x3824, 0x08}, {0x460c, 0x22},
+		{TIMING_PCLK_DIV_REG, 0x08},
+		{VFIFO_CTRL0C_REG, 0x22},
 	};
 	int ret;
 
@@ -841,8 +872,7 @@ static int ov5640_set_fmt_jpeg(const struct device *dev)
 	if (ret) {
 		return ret;
 	}
-	ret = video_modify_cci_reg(&cfg->i2c, OV5640_REG8(TIMING_TC_REG21_REG),
-				   BIT(5), BIT(5));
+	ret = video_modify_cci_reg(&cfg->i2c, OV5640_REG8(TIMING_TC_REG21_REG), BIT(5), BIT(5));
 	if (ret) {
 		return ret;
 	}
@@ -850,14 +880,12 @@ static int ov5640_set_fmt_jpeg(const struct device *dev)
 	if (ret) {
 		return ret;
 	}
-	ret = video_modify_cci_reg(&cfg->i2c, OV5640_REG8(TIMING_TC_REG21_REG),
-				   BIT(2) | BIT(1),
+	ret = video_modify_cci_reg(&cfg->i2c, OV5640_REG8(TIMING_TC_REG21_REG), BIT(2) | BIT(1),
 				   drv_data->ctrls[OV5640_CTRL_HFLIP].val ? 0 : BIT(2) | BIT(1));
 	if (ret) {
 		return ret;
 	}
-	ret = video_modify_cci_reg(&cfg->i2c, OV5640_REG8(TIMING_TC_REG20_REG),
-				   BIT(2) | BIT(1),
+	ret = video_modify_cci_reg(&cfg->i2c, OV5640_REG8(TIMING_TC_REG20_REG), BIT(2) | BIT(1),
 				   drv_data->ctrls[OV5640_CTRL_VFLIP].val ? BIT(2) | BIT(1) : 0);
 	if (ret) {
 		return ret;
@@ -871,13 +899,14 @@ static int ov5640_restore_dvp_rgb(const struct device *dev)
 	const struct ov5640_config *cfg = dev->config;
 	struct ov5640_data *data = dev->data;
 	const struct video_reg16 rgb_params[] = {
-		{SYS_RESET02_REG, 0x1c}, {SYS_CLK_ENABLE02_REG, 0xc3},
-		{0x471c, 0x50}, {0x4713, 0x04},
-		{TIMING_TC_REG20_REG,
-		 data->ctrls[OV5640_CTRL_VFLIP].val ? 0x47 : 0x41},
-		{TIMING_TC_REG21_REG,
-		 data->ctrls[OV5640_CTRL_HFLIP].val ? 0x01 : 0x07},
-		{0x4514, 0x00}, {0x4520, 0x00},
+		{SYS_RESET02_REG, 0x1c},
+		{SYS_CLK_ENABLE02_REG, 0xc3},
+		{DVP_CTRL1C_REG, 0x50},
+		{JPG_MODE_SELECT_REG, 0x04},
+		{TIMING_TC_REG20_REG, data->ctrls[OV5640_CTRL_VFLIP].val ? 0x47 : 0x41},
+		{TIMING_TC_REG21_REG, data->ctrls[OV5640_CTRL_HFLIP].val ? 0x01 : 0x07},
+		{JPEG_ORIENTATION_REG, 0x00},
+		{REG4520, 0x00},
 	};
 	int ret;
 
@@ -889,44 +918,74 @@ static int ov5640_restore_dvp_rgb(const struct device *dev)
 	return video_modify_cci_reg(&cfg->i2c, OV5640_REG8(ISP_CTRL01_REG), BIT(5), BIT(5));
 }
 
+static int ov5640_set_ctrl_exposure(const struct device *dev);
+
+static int ov5640_update_exposure_range(const struct device *dev)
+{
+	const struct ov5640_config *cfg = dev->config;
+	struct ov5640_data *data = dev->data;
+	struct video_ctrl *exposure = &data->ctrls[OV5640_CTRL_EXPOSURE];
+	uint32_t vts;
+	int32_t max;
+	int32_t old;
+	int ret;
+
+	ret = video_read_cci_reg(&cfg->i2c, OV5640_REG16(TIMING_VTS), &vts);
+	if (ret) {
+		return ret;
+	}
+	if (vts <= 4) {
+		return -ERANGE;
+	}
+
+	max = vts - 4;
+	if (data->ctrls[OV5640_CTRL_AUTO_EXPOSURE].val == VIDEO_EXPOSURE_MANUAL &&
+	    exposure->val > max) {
+		old = exposure->val;
+		exposure->val = max;
+		ret = ov5640_set_ctrl_exposure(dev);
+		if (ret) {
+			exposure->val = old;
+			return ret;
+		}
+	}
+
+	exposure->range.max = max;
+	return 0;
+}
+
 static int ov5640_set_fmt(const struct device *dev, struct video_format *fmt)
 {
 	struct ov5640_data *drv_data = dev->data;
 	const struct ov5640_config *cfg = dev->config;
-	int ret, i;
+	int ret;
+	size_t i, cap_index;
 	bool was_jpeg = drv_data->fmt.pixelformat == VIDEO_PIX_FMT_JPEG;
 	struct video_frmival def_frmival;
 	const struct video_format_cap *fmts;
 	const struct ov5640_mode_config *modes;
-	size_t num_fmts;
 	size_t array_size_modes;
 
 	if (ov5640_is_dvp(dev)) {
 		fmts = dvp_fmts;
 		modes = dvp_modes;
-		num_fmts = ARRAY_SIZE(dvp_fmts);
 		array_size_modes = ARRAY_SIZE(dvp_modes);
 	} else {
 		fmts = csi2_fmts;
 		modes = csi2_modes;
-		num_fmts = ARRAY_SIZE(csi2_fmts);
 		array_size_modes = ARRAY_SIZE(csi2_modes);
 	}
 
-	for (i = 0; i < num_fmts; ++i) {
-		if (fmt->pixelformat == fmts[i].pixelformat && fmt->width >= fmts[i].width_min &&
-		    fmt->width <= fmts[i].width_max && fmt->height >= fmts[i].height_min &&
-		    fmt->height <= fmts[i].height_max) {
-			break;
-		}
-	}
-
-	if (i == num_fmts) {
+	ret = video_format_caps_index(fmts, fmt, &cap_index);
+	if (ret) {
 		LOG_ERR("Unsupported pixel format or resolution");
 		return -ENOTSUP;
 	}
 
-	if (!memcmp(&drv_data->fmt, fmt, sizeof(drv_data->fmt))) {
+	/* Pitch and size are receiver metadata, not sensor mode parameters. */
+	if (drv_data->fmt.pixelformat == fmt->pixelformat && drv_data->fmt.width == fmt->width &&
+	    drv_data->fmt.height == fmt->height) {
+		drv_data->fmt = *fmt;
 		return 0;
 	}
 
@@ -946,16 +1005,16 @@ static int ov5640_set_fmt(const struct device *dev, struct video_format *fmt)
 		/* In all resolution except HD, set DVP PCLK divider in manual mode */
 		if (fmt->width != 1280 || fmt->height != 720) {
 			struct video_reg16 pclk_divider[] = {
-				{0x3824, 0x02},
-				{0x460c, 0x22},
+				{TIMING_PCLK_DIV_REG, 0x02},
+				{VFIFO_CTRL0C_REG, 0x22},
 			};
 
 			ret = video_write_cci_multiregs16(&cfg->i2c, pclk_divider,
 							  ARRAY_SIZE(pclk_divider));
 		} else {
 			struct video_reg16 pclk_divider[] = {
-				{0x3824, 0x04},
-				{0x460c, 0x20},
+				{TIMING_PCLK_DIV_REG, 0x04},
+				{VFIFO_CTRL0C_REG, 0x20},
 			};
 
 			ret = video_write_cci_multiregs16(&cfg->i2c, pclk_divider,
@@ -970,10 +1029,14 @@ static int ov5640_set_fmt(const struct device *dev, struct video_format *fmt)
 		break;
 	}
 
+	if (i == array_size_modes) {
+		return -ENOTSUP;
+	}
+
 	/* Set pixel format */
 	struct video_reg16 fmt_params[] = {
-		{0x4300, 0x6f},
-		{0x501f, 0x01},
+		{FORMAT_CTRL00_REG, 0x6f},
+		{ISP_FORMAT_MUX_REG, 0x01},
 	};
 
 	if (fmt->pixelformat == VIDEO_PIX_FMT_YUYV) {
@@ -1008,6 +1071,11 @@ static int ov5640_set_fmt(const struct device *dev, struct video_format *fmt)
 	} else if (was_jpeg && ov5640_is_dvp(dev)) {
 		ret = ov5640_restore_dvp_rgb(dev);
 	}
+	if (ret) {
+		return ret;
+	}
+
+	ret = ov5640_update_exposure_range(dev);
 	if (ret) {
 		return ret;
 	}
@@ -1251,6 +1319,83 @@ static int ov5640_set_ctrl_power_line_freq(const struct device *dev, int value)
 	return video_modify_cci_reg(&cfg->i2c, OV5640_REG8(HZ5060_CTRL01_REG), BIT(7), BIT(7));
 }
 
+/* VIDEO_CID_EXPOSURE is in sensor lines, not 100-us units. */
+static int ov5640_set_ctrl_exposure(const struct device *dev)
+{
+	const struct ov5640_config *cfg = dev->config;
+	struct ov5640_data *data = dev->data;
+	struct video_ctrl *ctrls = data->ctrls;
+	uint32_t vts, exposure;
+	int ret;
+
+	if (ctrls[OV5640_CTRL_AUTO_EXPOSURE].val == VIDEO_EXPOSURE_AUTO) {
+		return video_modify_cci_reg(&cfg->i2c, OV5640_REG8(AEC_PK_MANUAL), BIT(0), 0);
+	}
+
+	ret = video_read_cci_reg(&cfg->i2c, OV5640_REG16(TIMING_VTS), &vts);
+	if (ret) {
+		return ret;
+	}
+	if (vts <= 4 || ctrls[OV5640_CTRL_EXPOSURE].val > (int32_t)vts - 4) {
+		return -ERANGE;
+	}
+
+	exposure = (uint32_t)ctrls[OV5640_CTRL_EXPOSURE].val << 4;
+	ret = video_modify_cci_reg(&cfg->i2c, OV5640_REG8(AEC_PK_MANUAL), BIT(0), BIT(0));
+	if (ret) {
+		return ret;
+	}
+	ret = video_modify_cci_reg(&cfg->i2c, OV5640_REG8(AEC_PK_EXPOSURE), 0x0f, exposure >> 16);
+	if (ret) {
+		return ret;
+	}
+	return video_write_cci_reg(&cfg->i2c, OV5640_REG16(AEC_PK_EXPOSURE + 1), exposure & 0xffff);
+}
+
+static int ov5640_set_wb_gain(const struct ov5640_config *cfg, uint16_t reg, uint32_t gain)
+{
+	int ret;
+
+	ret = video_modify_cci_reg(&cfg->i2c, OV5640_REG8(reg), 0x0f, gain >> 8);
+	if (ret) {
+		return ret;
+	}
+	return video_write_cci_reg(&cfg->i2c, OV5640_REG8(reg + 1), gain & 0xff);
+}
+
+static int ov5640_set_ctrl_wb(const struct device *dev)
+{
+	const struct ov5640_config *cfg = dev->config;
+	struct ov5640_data *data = dev->data;
+	struct video_ctrl *ctrls = data->ctrls;
+	int ret;
+
+	ret = video_modify_cci_reg(&cfg->i2c, OV5640_REG8(ISP_CTRL01_REG), BIT(0), BIT(0));
+	if (ret) {
+		return ret;
+	}
+	ret = video_modify_cci_reg(&cfg->i2c, OV5640_REG8(AWB_CTRL22_REG), BIT(5), 0);
+	if (ret) {
+		return ret;
+	}
+	ret = video_modify_cci_reg(&cfg->i2c, OV5640_REG8(AWB_MANUAL), BIT(0),
+				   ctrls[OV5640_CTRL_AUTO_WB].val ? 0 : BIT(0));
+	if (ret || ctrls[OV5640_CTRL_AUTO_WB].val) {
+		return ret;
+	}
+
+	/* Q10 ratios, with green fixed at unity in manual mode. */
+	ret = ov5640_set_wb_gain(cfg, AWB_R_GAIN, ctrls[OV5640_CTRL_RED_BALANCE].val);
+	if (ret) {
+		return ret;
+	}
+	ret = ov5640_set_wb_gain(cfg, AWB_G_GAIN, 1024);
+	if (ret) {
+		return ret;
+	}
+	return ov5640_set_wb_gain(cfg, AWB_B_GAIN, ctrls[OV5640_CTRL_BLUE_BALANCE].val);
+}
+
 static int ov5640_set_ctrl(const struct device *dev, uint32_t id)
 {
 	struct ov5640_data *drv_data = dev->data;
@@ -1269,6 +1414,10 @@ static int ov5640_set_ctrl(const struct device *dev, uint32_t id)
 		return ov5640_set_ctrl_contrast(dev, ctrls[OV5640_CTRL_CONTRAST].val);
 	case VIDEO_CID_AUTOGAIN:
 		return ov5640_set_ctrl_gain(dev);
+	case VIDEO_CID_EXPOSURE_AUTO:
+		return ov5640_set_ctrl_exposure(dev);
+	case VIDEO_CID_AUTO_WHITE_BALANCE:
+		return ov5640_set_ctrl_wb(dev);
 	case VIDEO_CID_HFLIP:
 		return ov5640_set_ctrl_hflip(dev, ctrls[OV5640_CTRL_HFLIP].val);
 	case VIDEO_CID_VFLIP:
@@ -1299,6 +1448,61 @@ static int ov5640_get_gain(const struct device *dev)
 	return (int)(gain & 0x3ff);
 }
 
+static int ov5640_get_exposure(const struct device *dev)
+{
+	const struct ov5640_config *cfg = dev->config;
+	const struct ov5640_data *data = dev->data;
+	uint32_t exposure, vts, max;
+	int ret;
+
+	ret = video_read_cci_reg(&cfg->i2c, AEC_PK_EXPOSURE | VIDEO_REG_ADDR16_DATA24_BE,
+				 &exposure);
+	if (ret) {
+		return ret;
+	}
+	ret = video_read_cci_reg(&cfg->i2c, OV5640_REG16(TIMING_VTS), &vts);
+	if (ret) {
+		return ret;
+	}
+	if (vts <= 4) {
+		return -ERANGE;
+	}
+	/* Keep the auto-to-manual snapshot within the writable range. */
+	max = MIN(vts - 4, (uint32_t)data->ctrls[OV5640_CTRL_EXPOSURE].range.max);
+
+	return CLAMP((exposure & 0xfffff) >> 4, 1U, max);
+}
+
+static int ov5640_get_wb(const struct device *dev)
+{
+	const struct ov5640_config *cfg = dev->config;
+	struct ov5640_data *data = dev->data;
+	uint32_t red, green, blue;
+	int ret;
+
+	ret = video_read_cci_reg(&cfg->i2c, OV5640_REG16(AWB_R_GAIN), &red);
+	if (ret) {
+		return ret;
+	}
+	ret = video_read_cci_reg(&cfg->i2c, OV5640_REG16(AWB_G_GAIN), &green);
+	if (ret) {
+		return ret;
+	}
+	ret = video_read_cci_reg(&cfg->i2c, OV5640_REG16(AWB_B_GAIN), &blue);
+	if (ret) {
+		return ret;
+	}
+	green &= 0xfff;
+	if (!green) {
+		return -EIO;
+	}
+	data->ctrls[OV5640_CTRL_RED_BALANCE].val =
+		CLAMP(DIV_ROUND_CLOSEST((red & 0xfff) * 1024U, green), 1U, 4095U);
+	data->ctrls[OV5640_CTRL_BLUE_BALANCE].val =
+		CLAMP(DIV_ROUND_CLOSEST((blue & 0xfff) * 1024U, green), 1U, 4095U);
+	return 0;
+}
+
 static int ov5640_get_volatile_ctrl(const struct device *dev, uint32_t id)
 {
 	int val;
@@ -1313,6 +1517,15 @@ static int ov5640_get_volatile_ctrl(const struct device *dev, uint32_t id)
 		}
 		ctrls[OV5640_CTRL_GAIN].val = val;
 		break;
+	case VIDEO_CID_EXPOSURE_AUTO:
+		val = ov5640_get_exposure(dev);
+		if (val < 0) {
+			return val;
+		}
+		ctrls[OV5640_CTRL_EXPOSURE].val = val;
+		break;
+	case VIDEO_CID_AUTO_WHITE_BALANCE:
+		return ov5640_get_wb(dev);
 	}
 
 	return 0;
@@ -1330,16 +1543,23 @@ static int ov5640_get_frmival(const struct device *dev, struct video_frmival *fr
 
 static int ov5640_enum_frmival(const struct device *dev, struct video_frmival_enum *fie)
 {
+	const struct video_format_cap *fmts;
 	const struct ov5640_mode_config *modes;
 	size_t array_size_modes;
-	uint8_t i = 0;
+	size_t i, cap_index;
 
 	if (ov5640_is_dvp(dev)) {
+		fmts = dvp_fmts;
 		modes = dvp_modes;
 		array_size_modes = ARRAY_SIZE(dvp_modes);
 	} else {
+		fmts = csi2_fmts;
 		modes = csi2_modes;
 		array_size_modes = ARRAY_SIZE(csi2_modes);
+	}
+
+	if (video_format_caps_index(fmts, fie->format, &cap_index)) {
+		return -EINVAL;
 	}
 
 	for (i = 0; i < array_size_modes; i++) {
@@ -1350,11 +1570,7 @@ static int ov5640_enum_frmival(const struct device *dev, struct video_frmival_en
 	}
 
 	if (i == array_size_modes || fie->index >= ARRAY_SIZE(ov5640_frame_rates) ||
-	    ov5640_frame_rates[fie->index] > modes[i].max_frmrate ||
-	    (ov5640_is_dvp(dev) && modes[i].width == 2592 &&
-	     fie->format->pixelformat != VIDEO_PIX_FMT_JPEG) ||
-	    (fie->format->pixelformat == VIDEO_PIX_FMT_JPEG &&
-	     (!ov5640_is_dvp(dev) || modes[i].width != 2592))) {
+	    ov5640_frame_rates[fie->index] > modes[i].max_frmrate) {
 		return -EINVAL;
 	}
 
@@ -1398,7 +1614,16 @@ static int ov5640_init_controls(const struct device *dev)
 		return ret;
 	}
 
-	return video_auto_cluster_ctrl(&ctrls[OV5640_CTRL_AUTO_GAIN], 2, 0, true);
+	ret = video_auto_cluster_ctrl(&ctrls[OV5640_CTRL_AUTO_GAIN], 2, 0, true);
+	if (ret) {
+		return ret;
+	}
+	ret = video_auto_cluster_ctrl(&ctrls[OV5640_CTRL_AUTO_EXPOSURE], 2, VIDEO_EXPOSURE_MANUAL,
+				      true);
+	if (ret) {
+		return ret;
+	}
+	return video_auto_cluster_ctrl(&ctrls[OV5640_CTRL_AUTO_WB], 3, 0, true);
 }
 
 static int ov5640_init(const struct device *dev)
@@ -1595,27 +1820,49 @@ static int ov5640_init(const struct device *dev)
 
 #define OV5640_INIT(n)                                                                             \
 	static struct ov5640_data ov5640_data_##n = {                                              \
-		.ctrls = {                                                                         \
-			[OV5640_CTRL_AUTO_GAIN] = {.id = VIDEO_CID_AUTOGAIN,                       \
-				.range = {.def = 1}},                                              \
-			[OV5640_CTRL_GAIN] = {.id = VIDEO_CID_ANALOGUE_GAIN,                       \
-				.range = {.max = 1023}},                                           \
-			[OV5640_CTRL_BRIGHTNESS] = {.id = VIDEO_CID_BRIGHTNESS,                    \
-				.range = {.min = -15, .max = 15}},                                 \
-			[OV5640_CTRL_CONTRAST] = {.id = VIDEO_CID_CONTRAST, .range = {.max = 255}},\
-			[OV5640_CTRL_HUE] = {.id = VIDEO_CID_HUE, .range = {.max = 359}},          \
-			[OV5640_CTRL_SATURATION] = {.id = VIDEO_CID_SATURATION,                    \
-				.range = {.max = 255, .def = 64}},                                 \
-			[OV5640_CTRL_HFLIP] = {.id = VIDEO_CID_HFLIP},                             \
-			[OV5640_CTRL_VFLIP] = {.id = VIDEO_CID_VFLIP},                             \
-			[OV5640_CTRL_LIGHT_FREQ] = {.id = VIDEO_CID_POWER_LINE_FREQUENCY,          \
-				.range = {.def = VIDEO_CID_POWER_LINE_FREQUENCY_50HZ}},            \
-			[OV5640_CTRL_TEST_PATTERN] = {.id = VIDEO_CID_TEST_PATTERN,                \
-				.menu = test_pattern_menu},                                        \
-			[OV5640_CTRL_PIXEL_RATE] = {.id = VIDEO_CID_PIXEL_RATE},                   \
-			[OV5640_CTRL_JPEG_QUALITY] = {.id = VIDEO_CID_JPEG_COMPRESSION_QUALITY,   \
-				.range = {.min = 1, .max = 100, .def = 81}},                      \
-		},                                                                                 \
+		.ctrls =                                                                           \
+			{                                                                          \
+				[OV5640_CTRL_AUTO_GAIN] = {.id = VIDEO_CID_AUTOGAIN,               \
+							   .range = {.def = 1}},                   \
+				[OV5640_CTRL_GAIN] = {.id = VIDEO_CID_ANALOGUE_GAIN,               \
+						      .range = {.max = 1023}},                     \
+				[OV5640_CTRL_AUTO_EXPOSURE] =                                      \
+					{.id = VIDEO_CID_EXPOSURE_AUTO,                            \
+					 .range = {.max = VIDEO_EXPOSURE_MANUAL,                   \
+						   .def = VIDEO_EXPOSURE_AUTO}},                   \
+				[OV5640_CTRL_EXPOSURE] = {.id = VIDEO_CID_EXPOSURE,                \
+							  .range = {.min = 1,                      \
+								    .max = 65531,                  \
+								    .def = 160}},                  \
+				[OV5640_CTRL_AUTO_WB] = {.id = VIDEO_CID_AUTO_WHITE_BALANCE,       \
+							 .range = {.def = 1}},                     \
+				[OV5640_CTRL_RED_BALANCE] = {.id = VIDEO_CID_RED_BALANCE,          \
+							     .range = {.min = 1,                   \
+								       .max = 4095,                \
+								       .def = 1024}},              \
+				[OV5640_CTRL_BLUE_BALANCE] = {.id = VIDEO_CID_BLUE_BALANCE,        \
+							      .range = {.min = 1,                  \
+									.max = 4095,               \
+									.def = 1024}},             \
+				[OV5640_CTRL_BRIGHTNESS] = {.id = VIDEO_CID_BRIGHTNESS,            \
+							    .range = {.min = -15, .max = 15}},     \
+				[OV5640_CTRL_CONTRAST] = {.id = VIDEO_CID_CONTRAST,                \
+							  .range = {.max = 255}},                  \
+				[OV5640_CTRL_HUE] = {.id = VIDEO_CID_HUE, .range = {.max = 359}},  \
+				[OV5640_CTRL_SATURATION] = {.id = VIDEO_CID_SATURATION,            \
+							    .range = {.max = 255, .def = 64}},     \
+				[OV5640_CTRL_HFLIP] = {.id = VIDEO_CID_HFLIP},                     \
+				[OV5640_CTRL_VFLIP] = {.id = VIDEO_CID_VFLIP},                     \
+				[OV5640_CTRL_LIGHT_FREQ] =                                         \
+					{.id = VIDEO_CID_POWER_LINE_FREQUENCY,                     \
+					 .range = {.def = VIDEO_CID_POWER_LINE_FREQUENCY_50HZ}},   \
+				[OV5640_CTRL_TEST_PATTERN] = {.id = VIDEO_CID_TEST_PATTERN,        \
+							      .menu = test_pattern_menu},          \
+				[OV5640_CTRL_PIXEL_RATE] = {.id = VIDEO_CID_PIXEL_RATE},           \
+				[OV5640_CTRL_JPEG_QUALITY] =                                       \
+					{.id = VIDEO_CID_JPEG_COMPRESSION_QUALITY,                 \
+					 .range = {.min = 1, .max = 100, .def = 81}},              \
+			},                                                                         \
 	};                                                                                         \
                                                                                                    \
 	static const struct ov5640_config ov5640_cfg_##n = {                                       \
@@ -1626,9 +1873,7 @@ static int ov5640_init(const struct device *dev)
 		.pclk_sample = OV5640_EP_PROP_OR(n, pclk_sample, 0),                               \
 		.hsync_active = OV5640_EP_PROP_OR(n, hsync_active, 0),                             \
 		.vsync_active = OV5640_EP_PROP_OR(n, vsync_active, 0),                             \
-		OV5640_GET_RESET_GPIO(n)                                                           \
-		OV5640_GET_POWERDOWN_GPIO(n)                                                       \
-	};                                                                                         \
+		OV5640_GET_RESET_GPIO(n) OV5640_GET_POWERDOWN_GPIO(n)};                            \
                                                                                                    \
 	DEVICE_DT_INST_DEFINE(n, &ov5640_init, NULL, &ov5640_data_##n, &ov5640_cfg_##n,            \
 			      POST_KERNEL, CONFIG_VIDEO_INIT_PRIORITY, &ov5640_driver_api);        \
