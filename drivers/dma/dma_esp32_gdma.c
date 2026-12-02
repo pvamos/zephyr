@@ -149,6 +149,9 @@ struct dma_esp32_channel {
 	uint32_t burst_length;
 	dma_callback_t cb;
 	void *user_data;
+#if defined(CONFIG_SOC_SERIES_ESP32S3)
+	bool camera_eof_callback;
+#endif
 	union {
 		esp_dma_desc_t desc_list[CONFIG_DMA_ESP32_MAX_DESCRIPTOR_NUM];
 		uint8_t desc_lines[ROUND_UP(CONFIG_DMA_ESP32_MAX_DESCRIPTOR_NUM *
@@ -575,6 +578,27 @@ static void IRAM_ATTR dma_esp32_isr_handle_rx(const struct device *dev,
 	rx->readers++;
 	cb = rx->cb;
 	user_data = rx->user_data;
+
+#if defined(CONFIG_SOC_SERIES_ESP32S3)
+	/*
+	 * Descriptor exhaustion may coincide with RX_DONE. A successful
+	 * EOF with DESC_EMPTY alone can be a legitimate exact-size frame.
+	 */
+	if (rx->periph_id == SOC_GDMA_TRIG_PERIPH_CAM0 &&
+	    ((intr_status & (GDMA_LL_EVENT_RX_DESC_ERROR | GDMA_LL_EVENT_RX_ERR_EOF)) ||
+	     ((intr_status & GDMA_LL_EVENT_RX_DESC_EMPTY) &&
+	      !(intr_status & GDMA_LL_EVENT_RX_SUC_EOF)))) {
+		status = (intr_status & (GDMA_LL_EVENT_RX_DESC_ERROR | GDMA_LL_EVENT_RX_ERR_EOF))
+				 ? -EIO
+				 : -ENOSPC;
+		pm_unlock = true;
+
+		/* Avoid repeated terminal interrupts until stop/rearm. */
+		gdma_hal_enable_intr(&data->hal, rx->channel_id, GDMA_CHANNEL_DIRECTION_RX,
+				     GDMA_LL_RX_EVENT_MASK, false);
+		goto notify_locked;
+	}
+#endif
 	k_spin_unlock(&data->lock, key);
 
 	if (intr_status & GDMA_LL_EVENT_RX_SUC_EOF) {
@@ -595,16 +619,28 @@ static void IRAM_ATTR dma_esp32_isr_handle_rx(const struct device *dev,
 	}
 
 	key = k_spin_lock(&data->lock);
+#if defined(CONFIG_SOC_SERIES_ESP32S3)
+notify_locked:
+#endif
 	rx->readers--;
 #if CONFIG_PM
 	if (pm_unlock) {
 		dma_esp32_pm_policy_state_lock_put(rx);
 	}
 #endif
+#if defined(CONFIG_SOC_SERIES_ESP32S3)
+	rx->camera_eof_callback = cb != NULL && status == DMA_STATUS_COMPLETE &&
+				  rx->periph_id == SOC_GDMA_TRIG_PERIPH_CAM0;
+#endif
 	k_spin_unlock(&data->lock, key);
 
 	if (cb) {
 		cb(dev, user_data, rx->channel_id * 2, status);
+#if defined(CONFIG_SOC_SERIES_ESP32S3)
+		key = k_spin_lock(&data->lock);
+		rx->camera_eof_callback = false;
+		k_spin_unlock(&data->lock, key);
+#endif
 	}
 }
 
@@ -759,9 +795,25 @@ static void dma_esp32_publish_descriptors(struct dma_esp32_channel *dma_channel,
 	dma_channel->restart_pending = false;
 }
 
+/* Camera PSRAM RX chains must preserve the configured burst alignment. */
+static bool dma_esp32_cam_psram_64(const struct dma_esp32_channel *channel, uint32_t addr,
+				   uint32_t burst_length)
+{
+#if defined(CONFIG_SOC_SERIES_ESP32S3) && defined(CONFIG_SOC_FAMILY_ESPRESSIF_SPIRAM)
+	return channel->dir == DMA_RX && channel->periph_id == SOC_GDMA_TRIG_PERIPH_CAM0 &&
+	       burst_length == 64 && esp_ptr_dma_ext_capable((void *)addr);
+#else
+	ARG_UNUSED(channel);
+	ARG_UNUSED(addr);
+	ARG_UNUSED(burst_length);
+	return false;
+#endif
+}
+
 /* Return a candidate tail; the caller publishes it after cache maintenance. */
 static int dma_esp32_config_descriptor(struct dma_esp32_channel *dma_channel,
-				       struct dma_block_config *block, esp_dma_desc_t **tail)
+				       struct dma_block_config *block, uint32_t burst_length,
+				       esp_dma_desc_t **tail)
 {
 	if (block == NULL) {
 		LOG_ERR("At least one dma block is required");
@@ -769,6 +821,7 @@ static int dma_esp32_config_descriptor(struct dma_esp32_channel *dma_channel,
 	}
 
 	uint32_t target_address = 0, block_size = 0;
+	uint32_t max_block_size = DMA_DESCRIPTOR_BUFFER_MAX_SIZE_4B_ALIGNED;
 	esp_dma_desc_t *desc_iter = dma_channel->desc_list;
 
 	for (int i = 0; i < ARRAY_SIZE(dma_channel->desc_list); ++i) {
@@ -809,6 +862,14 @@ static int dma_esp32_config_descriptor(struct dma_esp32_channel *dma_channel,
 			}
 
 			block_size = block->block_size;
+			max_block_size = DMA_DESCRIPTOR_BUFFER_MAX_SIZE_4B_ALIGNED;
+
+			if (dma_esp32_cam_psram_64(dma_channel, target_address, burst_length)) {
+				if ((target_address | block_size) & 63U) {
+					goto invalid;
+				}
+				max_block_size = ROUND_DOWN(max_block_size, 64U);
+			}
 
 			if (block_size == 0) {
 				LOG_ERR("Zero-length DMA block is not allowed");
@@ -818,8 +879,8 @@ static int dma_esp32_config_descriptor(struct dma_esp32_channel *dma_channel,
 
 		uint32_t buffer_size;
 
-		if (block_size > DMA_DESCRIPTOR_BUFFER_MAX_SIZE_4B_ALIGNED) {
-			buffer_size = DMA_DESCRIPTOR_BUFFER_MAX_SIZE_4B_ALIGNED;
+		if (block_size > max_block_size) {
+			buffer_size = max_block_size;
 		} else {
 			buffer_size = block_size;
 		}
@@ -991,7 +1052,8 @@ static int dma_esp32_config_rx(const struct device *dev, struct dma_esp32_channe
 	gdma_hal_clear_intr(&data->hal, dma_channel->channel_id, GDMA_CHANNEL_DIRECTION_RX,
 			    GDMA_LL_RX_EVENT_MASK);
 
-	return dma_esp32_config_descriptor(dma_channel, config_dma->head_block, tail);
+	return dma_esp32_config_descriptor(dma_channel, config_dma->head_block,
+					   config_dma->dest_burst_length, tail);
 }
 
 static int dma_esp32_config_tx(const struct device *dev, struct dma_esp32_channel *dma_channel,
@@ -1008,7 +1070,8 @@ static int dma_esp32_config_tx(const struct device *dev, struct dma_esp32_channe
 	gdma_hal_clear_intr(&data->hal, dma_channel->channel_id, GDMA_CHANNEL_DIRECTION_TX,
 			    GDMA_LL_TX_EVENT_MASK);
 
-	return dma_esp32_config_descriptor(dma_channel, config_dma->head_block, tail);
+	return dma_esp32_config_descriptor(dma_channel, config_dma->head_block,
+					   config_dma->dest_burst_length, tail);
 }
 
 /* The caller holds the controller lock. */
@@ -1246,9 +1309,16 @@ static int dma_esp32_start(const struct device *dev, uint32_t channel)
 		dma_channel_tx->running = true;
 	} else {
 		if (dma_channel->dir == DMA_RX) {
-			gdma_hal_enable_intr(
-				&data->hal, dma_channel->channel_id, GDMA_CHANNEL_DIRECTION_RX,
-				GDMA_LL_EVENT_RX_SUC_EOF | GDMA_LL_EVENT_RX_DONE, true);
+			uint32_t events = GDMA_LL_EVENT_RX_SUC_EOF | GDMA_LL_EVENT_RX_DONE;
+
+#if defined(CONFIG_SOC_SERIES_ESP32S3)
+			if (dma_channel->periph_id == SOC_GDMA_TRIG_PERIPH_CAM0) {
+				events |= GDMA_LL_EVENT_RX_DESC_EMPTY |
+					  GDMA_LL_EVENT_RX_DESC_ERROR | GDMA_LL_EVENT_RX_ERR_EOF;
+			}
+#endif
+			gdma_hal_enable_intr(&data->hal, dma_channel->channel_id,
+					     GDMA_CHANNEL_DIRECTION_RX, events, true);
 			gdma_hal_start_with_desc(&data->hal, dma_channel->channel_id,
 						 GDMA_CHANNEL_DIRECTION_RX,
 						 (intptr_t)dma_channel->desc_list);
@@ -1340,6 +1410,50 @@ static int dma_esp32_stop(const struct device *dev, uint32_t channel)
 	return 0;
 }
 
+#if defined(CONFIG_SOC_SERIES_ESP32S3)
+/*
+ * During a CAM0 successful EOF callback, use the latched EOF
+ * descriptor and validate hardware writeback before rearming.
+ * The caller holds the controller lock.
+ */
+static int IRAM_ATTR dma_esp32_camera_eof_status(struct dma_esp32_data *data,
+						 struct dma_esp32_channel *rx,
+						 struct dma_status *status)
+{
+	uintptr_t address = (uintptr_t)dma_ll_rx_get_suc_eof_desc(data, rx->channel_id);
+	esp_dma_desc_t *eof = dma_esp32_get_desc(rx, address);
+	uint32_t total = 0;
+	size_t index;
+
+	if (eof == NULL) {
+		return -EIO;
+	}
+
+	index = eof - rx->desc_list;
+
+	for (size_t i = 0; i <= index; ++i) {
+		esp_dma_desc_t *desc = &rx->desc_list[i];
+		esp_dma_desc_t *nc = dma_esp32_desc_uncached(desc);
+		uint32_t size = nc->dw0.size;
+		uint32_t length = nc->dw0.length;
+
+		if (nc->dw0.owner == DMA_DESCRIPTOR_BUFFER_OWNER_DMA || size == 0U ||
+		    length > size) {
+			return -EIO;
+		}
+		if (i != index && (length != size || nc->next != desc + 1)) {
+			return -EIO;
+		}
+		total += length;
+	}
+
+	status->read_position = index;
+	status->total_copied = total;
+
+	return 0;
+}
+#endif /* CONFIG_SOC_SERIES_ESP32S3 */
+
 /* May run in interrupt context: no logging here. */
 static int IRAM_ATTR dma_esp32_get_status(const struct device *dev, uint32_t channel,
 					  struct dma_status *status)
@@ -1376,6 +1490,14 @@ static int IRAM_ATTR dma_esp32_get_status(const struct device *dev, uint32_t cha
 	}
 	/* Keep the snapshot locked so an RX callback can rearm after it. */
 	if (dma_channel->dir == DMA_RX) {
+#if defined(CONFIG_SOC_SERIES_ESP32S3)
+		if (dma_channel->camera_eof_callback) {
+			int ret = dma_esp32_camera_eof_status(data, dma_channel, status);
+
+			k_spin_unlock(&data->lock, key);
+			return ret;
+		}
+#endif
 		address = (uintptr_t)dma_ll_rx_get_prefetched_desc(data, dma_channel->channel_id);
 		desc = dma_esp32_get_desc(dma_channel, address);
 		if (address == 0U) {
@@ -1552,6 +1674,7 @@ static int dma_esp32_reload(const struct device *dev, uint32_t channel, uint32_t
 	uint32_t buf;
 	uint8_t direction;
 	int periph_id;
+	uint32_t max_block_size = DMA_DESCRIPTOR_BUFFER_MAX_SIZE_4B_ALIGNED;
 
 	if (channel >= config->dma_channel_max) {
 		LOG_ERR("Unsupported channel");
@@ -1590,8 +1713,14 @@ retry:
 		goto retry;
 	}
 
-	if (size > ARRAY_SIZE(dma_channel->desc_list) *
-		   DMA_DESCRIPTOR_BUFFER_MAX_SIZE_4B_ALIGNED) {
+	if (dma_esp32_cam_psram_64(dma_channel, dst, dma_channel->burst_length)) {
+		if ((dst | size) & 63U) {
+			k_spin_unlock(&data->lock, key);
+			return -EINVAL;
+		}
+		max_block_size = ROUND_DOWN(max_block_size, 64U);
+	}
+	if (size > ARRAY_SIZE(dma_channel->desc_list) * max_block_size) {
 		k_spin_unlock(&data->lock, key);
 		LOG_ERR("Not enough DMA descriptors. Increase CONFIG_DMA_ESP32_MAX_DESCRIPTOR_NUM");
 		return -EINVAL;
@@ -1625,9 +1754,9 @@ retry:
 
 	for (int i = 0; i < ARRAY_SIZE(dma_channel->desc_list); ++i) {
 		memset(desc_iter, 0, sizeof(esp_dma_desc_t));
-		desc_iter->buffer = (void *)(buf + DMA_DESCRIPTOR_BUFFER_MAX_SIZE_4B_ALIGNED * i);
+		desc_iter->buffer = (void *)(buf + max_block_size * i);
 		desc_iter->dw0.owner = DMA_DESCRIPTOR_BUFFER_OWNER_DMA;
-		if (size <= DMA_DESCRIPTOR_BUFFER_MAX_SIZE_4B_ALIGNED) {
+		if (size <= max_block_size) {
 			desc_iter->dw0.size = size;
 			if (dma_channel->dir == DMA_TX) {
 				desc_iter->dw0.length = size;
@@ -1636,11 +1765,11 @@ retry:
 			desc_iter->next = NULL;
 			break;
 		}
-		desc_iter->dw0.size = DMA_DESCRIPTOR_BUFFER_MAX_SIZE_4B_ALIGNED;
+		desc_iter->dw0.size = max_block_size;
 		if (dma_channel->dir == DMA_TX) {
-			desc_iter->dw0.length = DMA_DESCRIPTOR_BUFFER_MAX_SIZE_4B_ALIGNED;
+			desc_iter->dw0.length = max_block_size;
 		}
-		size -= DMA_DESCRIPTOR_BUFFER_MAX_SIZE_4B_ALIGNED;
+		size -= max_block_size;
 		desc_iter->next = desc_iter + 1;
 		desc_iter += 1;
 	}
