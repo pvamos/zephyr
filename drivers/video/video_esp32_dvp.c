@@ -605,7 +605,28 @@ static int video_esp32_flush(const struct device *dev, bool cancel)
 			VIDEO_ESP32_RAISE_OUT_SIG_IF_ENABLED(VIDEO_BUF_ABORTED)
 		}
 	} else {
-		while (!k_fifo_is_empty(&data->fifo_in)) {
+		for (;;) {
+			k_spinlock_key_t key = k_spin_lock(&data->capture_lock);
+			int error = atomic_get(&data->rx_error);
+			bool pending = data->active_vbuf || !k_fifo_is_empty(&data->fifo_in);
+			bool enabled = data->capture_enabled;
+
+			k_spin_unlock(&data->capture_lock, key);
+
+			/*
+			 * A stopped stream may retain an error for its queued
+			 * error token. Do not apply it to a new idle queue.
+			 */
+			if (!enabled) {
+				return pending ? -EBUSY : 0;
+			}
+			if (error) {
+				return error;
+			}
+			if (!pending) {
+				break;
+			}
+
 			k_sleep(K_MSEC(1));
 		}
 	}
