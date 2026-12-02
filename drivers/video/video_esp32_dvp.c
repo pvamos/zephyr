@@ -34,7 +34,7 @@ LOG_MODULE_REGISTER(video_esp32_lcd_cam, CONFIG_VIDEO_LOG_LEVEL);
 
 /* Match the GDMA descriptor limit and RX reload alignment. */
 #define VIDEO_ESP32_DMA_BUFFER_MAX_SIZE 4092
-#define VIDEO_ESP32_VSYNC_MASK          0x04
+#define VIDEO_ESP32_PSRAM_ALIGNMENT     64U
 
 #ifdef CONFIG_POLL
 #define VIDEO_ESP32_RAISE_OUT_SIG_IF_ENABLED(result)                                               \
@@ -79,7 +79,6 @@ struct video_esp32_data {
 	struct video_buffer rx_error_token;
 	struct k_fifo fifo_in;
 	struct k_fifo fifo_out;
-	struct dma_block_config dma_blocks[CONFIG_DMA_ESP32_MAX_DESCRIPTOR_NUM];
 #ifdef CONFIG_POLL
 	struct k_poll_signal *signal_out;
 #endif
@@ -249,10 +248,8 @@ static int video_esp32_set_stream(const struct device *dev, bool enable, enum vi
 	struct video_esp32_data *data = dev->data;
 	struct dma_status dma_status = {0};
 	struct dma_config dma_cfg = {0};
-	struct dma_block_config *dma_block_iter = data->dma_blocks;
+	struct dma_block_config block = {0};
 	struct video_buffer *vbuf;
-	uint32_t buffer_size = 0;
-	uint32_t block_size = VIDEO_ESP32_DMA_BUFFER_MAX_SIZE;
 	int error = 0;
 	int ret;
 
@@ -310,39 +307,15 @@ static int video_esp32_set_stream(const struct device *dev, bool enable, enum vi
 		return -EAGAIN;
 	}
 
-	buffer_size = data->active_vbuf->bytesused;
-#if defined(CONFIG_SOC_SERIES_ESP32S3) && defined(CONFIG_SOC_FAMILY_ESPRESSIF_SPIRAM)
-	if (esp_ptr_dma_ext_capable(data->active_vbuf->buffer)) {
-		if (((uintptr_t)data->active_vbuf->buffer | buffer_size) & 63U) {
-			error = -EINVAL;
-			goto abort_buffer;
-		}
-		block_size = ROUND_DOWN(VIDEO_ESP32_DMA_BUFFER_MAX_SIZE, 64U);
-		dma_cfg.source_burst_length = 64;
-		dma_cfg.dest_burst_length = 64;
-	}
-#endif
-	memset(data->dma_blocks, 0, sizeof(data->dma_blocks));
-	for (int i = 0; i < CONFIG_DMA_ESP32_MAX_DESCRIPTOR_NUM; ++i) {
-		dma_block_iter->dest_address =
-			(uint32_t)data->active_vbuf->buffer + (i * block_size);
-		if (buffer_size <= block_size) {
-			dma_block_iter->block_size = buffer_size;
-			dma_block_iter->next_block = NULL;
-			dma_cfg.block_count = i + 1;
-			break;
-		}
-		dma_block_iter->block_size = block_size;
-		dma_block_iter->next_block = dma_block_iter + 1;
-		dma_block_iter++;
-		buffer_size -= block_size;
-	}
-
-	if (dma_cfg.block_count == 0) {
-		LOG_ERR("Not enough descriptors available. Increase "
-			"CONFIG_DMA_ESP32_MAX_DESCRIPTOR_NUM");
-		error = -ENOBUFS;
-		goto abort_buffer;
+	/* GDMA splits a contiguous buffer into hardware descriptors. */
+	block.dest_address = (uintptr_t)data->active_vbuf->buffer;
+	block.block_size = data->active_vbuf->bytesused;
+	dma_cfg.block_count = 1U;
+	dma_cfg.head_block = &block;
+	if (IS_ENABLED(CONFIG_SOC_SERIES_ESP32S3) &&
+	    IS_ENABLED(CONFIG_SOC_FAMILY_ESPRESSIF_SPIRAM)) {
+		dma_cfg.source_burst_length = VIDEO_ESP32_PSRAM_ALIGNMENT;
+		dma_cfg.dest_burst_length = VIDEO_ESP32_PSRAM_ALIGNMENT;
 	}
 
 	dma_cfg.channel_direction = PERIPHERAL_TO_MEMORY;
@@ -350,7 +323,6 @@ static int video_esp32_set_stream(const struct device *dev, bool enable, enum vi
 	dma_cfg.user_data = data;
 	dma_cfg.dma_slot = SOC_GDMA_TRIG_PERIPH_CAM0;
 	dma_cfg.complete_callback_en = 1;
-	dma_cfg.head_block = &data->dma_blocks[0];
 
 	error = dma_config(cfg->dma_dev, cfg->rx_dma_channel, &dma_cfg);
 	if (error) {
@@ -408,7 +380,8 @@ static int video_esp32_get_caps(const struct device *dev, struct video_caps *cap
 {
 	const struct video_esp32_config *config = dev->config;
 	/* JPEG buffers and camera RX into PSRAM require 64-byte alignment on S3. */
-	const size_t buf_align = IS_ENABLED(CONFIG_SOC_SERIES_ESP32S3) ? 64 : 1;
+	const size_t buf_align =
+		IS_ENABLED(CONFIG_SOC_SERIES_ESP32S3) ? VIDEO_ESP32_PSRAM_ALIGNMENT : 1U;
 	int ret;
 
 	/* The source may leave the buffer requirements unchanged. */
@@ -483,35 +456,72 @@ static int video_esp32_set_fmt(const struct device *dev, struct video_format *fm
 	return 0;
 }
 
+static int video_esp32_check_dma_buffer(uint8_t *buffer, uint32_t length)
+{
+	uintptr_t start = (uintptr_t)buffer;
+	uint32_t block_size = VIDEO_ESP32_DMA_BUFFER_MAX_SIZE;
+	void *last;
+	bool capable;
+
+	if (buffer == NULL || length == 0U || length - 1U > UINTPTR_MAX - start) {
+		return -EINVAL;
+	}
+	last = (void *)(start + length - 1U);
+	capable = esp_ptr_dma_capable(buffer) && esp_ptr_dma_capable(last);
+#if defined(CONFIG_SOC_FAMILY_ESPRESSIF_SPIRAM)
+	if (esp_ptr_dma_ext_capable(buffer)) {
+		capable = esp_ptr_dma_ext_capable(last);
+		if (IS_ENABLED(CONFIG_SOC_SERIES_ESP32S3)) {
+			if (!IS_ALIGNED(start | length, VIDEO_ESP32_PSRAM_ALIGNMENT)) {
+				return -EINVAL;
+			}
+			block_size = ROUND_DOWN(block_size, VIDEO_ESP32_PSRAM_ALIGNMENT);
+		}
+	}
+#endif
+	if (!capable) {
+		return -EINVAL;
+	}
+
+	if (DIV_ROUND_UP(length, block_size) > CONFIG_DMA_ESP32_MAX_DESCRIPTOR_NUM) {
+		return -ENOBUFS;
+	}
+	return 0;
+}
+
 static int video_esp32_enqueue(const struct device *dev, struct video_buffer *vbuf)
 {
 	struct video_esp32_data *data = dev->data;
+	uint32_t length;
+	int ret;
 
 	if (data->video_format.pixelformat == VIDEO_PIX_FMT_JPEG) {
-		/* Compressed data has no fixed line stride. DMA is bounded by the buffer. */
-		if (!vbuf->buffer || !vbuf->size ||
-		    (((uintptr_t)vbuf->buffer | vbuf->size) & 63U)) {
+		/* Compressed data has no fixed line stride. */
+		length = vbuf->size;
+		if (!IS_ALIGNED((uintptr_t)vbuf->buffer | length, VIDEO_ESP32_PSRAM_ALIGNMENT)) {
 			return -EINVAL;
 		}
-		vbuf->bytesused = vbuf->size;
 	} else {
 		uint64_t frame_size =
 			(uint64_t)data->video_format.pitch * data->video_format.height;
 
-		if (!vbuf->buffer || !frame_size || frame_size > UINT32_MAX ||
-		    frame_size > vbuf->size) {
+		if (frame_size > vbuf->size) {
 			return -EINVAL;
 		}
-		vbuf->bytesused = frame_size;
+		length = frame_size;
 	}
+
+	ret = video_esp32_check_dma_buffer(vbuf->buffer, length);
+	if (ret != 0) {
+		return ret;
+	}
+	vbuf->bytesused = length;
 	vbuf->line_offset = 0;
 
 	k_spinlock_key_t key = k_spin_lock(&data->capture_lock);
 
 	k_fifo_put(&data->fifo_in, vbuf);
 	if (data->capture_enabled && !data->active_vbuf && !atomic_get(&data->rx_error)) {
-		int ret;
-
 		data->active_vbuf = k_fifo_get(&data->fifo_in, K_NO_WAIT);
 		ret = video_esp32_reload_dma(data);
 		if (ret) {

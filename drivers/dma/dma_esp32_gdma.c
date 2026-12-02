@@ -1016,8 +1016,16 @@ static void dma_esp32_set_burst(struct dma_esp32_data *data, uint32_t channel_id
 }
 
 /* Largest burst length, up to the requested one, that an RX buffer is aligned to */
-static uint32_t dma_esp32_rx_burst(uint32_t burst_length, uint32_t addr, uint32_t size)
+static uint32_t dma_esp32_rx_burst(const struct dma_esp32_channel *channel, uint32_t burst_length,
+				   uint32_t addr, uint32_t size)
 {
+#if defined(CONFIG_SOC_SERIES_ESP32S3) && defined(CONFIG_SOC_FAMILY_ESPRESSIF_SPIRAM)
+	/* A camera queue can alternate between internal RAM and PSRAM. */
+	if (channel->periph_id == SOC_GDMA_TRIG_PERIPH_CAM0 && burst_length == 64U &&
+	    esp_ptr_dma_capable((void *)addr)) {
+		return 0U;
+	}
+#endif
 #if defined(CONFIG_SOC_FAMILY_ESPRESSIF_SPIRAM) && defined(GDMA_LL_AHB_RX_BURST_NEEDS_ALIGNMENT)
 	if (esp_ptr_dma_ext_capable((void *)addr)) {
 		while (burst_length > 16 && ((addr | size) & (burst_length - 1)) != 0) {
@@ -1037,8 +1045,8 @@ static int dma_esp32_config_rx(const struct device *dev, struct dma_esp32_channe
 
 	for (struct dma_block_config *block = config_dma->head_block; block != NULL;
 	     block = block->next_block) {
-		burst_length =
-			dma_esp32_rx_burst(burst_length, block->dest_address, block->block_size);
+		burst_length = dma_esp32_rx_burst(dma_channel, burst_length, block->dest_address,
+						  block->block_size);
 	}
 
 	dma_esp32_set_burst(data, dma_channel->channel_id, GDMA_CHANNEL_DIRECTION_RX, burst_length,
@@ -1745,9 +1753,10 @@ retry:
 	buf = direction == DMA_RX ? dst : src;
 	if (dma_channel->dir == DMA_RX) {
 		dma_esp32_stop_barrier(data, dma_channel->channel_id, GDMA_CHANNEL_DIRECTION_RX);
-		dma_esp32_set_burst(data, dma_channel->channel_id, GDMA_CHANNEL_DIRECTION_RX,
-				    dma_esp32_rx_burst(dma_channel->burst_length, dst, size),
-				    config->sram_alignment >= 4);
+		dma_esp32_set_burst(
+			data, dma_channel->channel_id, GDMA_CHANNEL_DIRECTION_RX,
+			dma_esp32_rx_burst(dma_channel, dma_channel->burst_length, dst, size),
+			config->sram_alignment >= 4);
 	} else if (dma_channel->dir == DMA_TX) {
 		dma_esp32_stop_barrier(data, dma_channel->channel_id, GDMA_CHANNEL_DIRECTION_TX);
 	}
