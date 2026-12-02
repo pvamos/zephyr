@@ -7,9 +7,11 @@
 
 &i2c0 {
 	status = "okay";
+
 	ov5640: camera@3c {
 		compatible = "ovti,ov5640";
 		reg = <0x3c>;
+
 		port {
 			endpoint {
 				remote-endpoint-label = "application";
