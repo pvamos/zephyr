@@ -790,7 +790,7 @@ static int ov5640_set_fmt_dvp(const struct ov5640_config *cfg)
 	return 0;
 }
 
-static int ov5640_set_frmival(const struct device *dev, struct video_frmival *frmival)
+static int ov5640_program_frmival(const struct device *dev, struct video_frmival *frmival)
 {
 	const struct ov5640_config *cfg = dev->config;
 	struct ov5640_data *drv_data = dev->data;
@@ -820,17 +820,24 @@ static int ov5640_set_frmival(const struct device *dev, struct video_frmival *fr
 		{PCLK_PERIOD_REG, 0x0a}};
 
 	ret = video_write_cci_multiregs16(&cfg->i2c, frmrate_params, ARRAY_SIZE(frmrate_params));
-	ret |= video_modify_cci_reg(&cfg->i2c, OV5640_REG8(SC_PLL_CTRL0_REG), 0x0f, MIPI_BIT_MODE);
-	ret |= video_modify_cci_reg(&cfg->i2c, OV5640_REG8(SC_PLL_CTRL3_REG), 0x1f,
-				    (LOG2CEIL(PLL_ROOT_DIV) << 4) | (PLL_PRE_DIV & 0x07));
-	ret |= video_modify_cci_reg(&cfg->i2c, OV5640_REG8(SYS_ROOT_DIV_REG), 0x3f,
-				    (LOG2CEIL(PCLK_ROOT_DIV) & 0x03 << 4) |
-					    (LOG2CEIL(SCLK2X_DIV) & 0x03 << 2) |
-					    (LOG2CEIL(SCLK_DIV) & 0x03));
-
 	if (ret) {
-		LOG_ERR("Unable to set frame interval");
-		return ret;
+		goto fail;
+	}
+	ret = video_modify_cci_reg(&cfg->i2c, OV5640_REG8(SC_PLL_CTRL0_REG), 0x0f, MIPI_BIT_MODE);
+	if (ret) {
+		goto fail;
+	}
+	ret = video_modify_cci_reg(&cfg->i2c, OV5640_REG8(SC_PLL_CTRL3_REG), 0x1f,
+				   (LOG2CEIL(PLL_ROOT_DIV) << 4) | (PLL_PRE_DIV & 0x07));
+	if (ret) {
+		goto fail;
+	}
+	ret = video_modify_cci_reg(&cfg->i2c, OV5640_REG8(SYS_ROOT_DIV_REG), 0x3f,
+				   ((LOG2CEIL(PCLK_ROOT_DIV) & 0x03) << 4) |
+					   ((LOG2CEIL(SCLK2X_DIV) & 0x03) << 2) |
+					   (LOG2CEIL(SCLK_DIV) & 0x03));
+	if (ret) {
+		goto fail;
 	}
 
 	drv_data->cur_frmrate = best_match;
@@ -843,6 +850,22 @@ static int ov5640_set_frmival(const struct device *dev, struct video_frmival *fr
 	frmival->denominator = best_match;
 
 	return 0;
+
+fail:
+	drv_data->format_dirty = true;
+	LOG_ERR("Unable to set frame interval (%d)", ret);
+	return ret;
+}
+
+static int ov5640_set_frmival(const struct device *dev, struct video_frmival *frmival)
+{
+	const struct ov5640_data *data = dev->data;
+
+	if (data->format_dirty) {
+		return -EIO;
+	}
+
+	return ov5640_program_frmival(dev, frmival);
 }
 
 /*
@@ -1098,7 +1121,7 @@ static int ov5640_set_fmt(const struct device *dev, struct video_format *fmt)
 	def_frmival.denominator = drv_data->cur_mode->def_frmrate;
 	def_frmival.numerator = 1;
 
-	ret = ov5640_set_frmival(dev, &def_frmival);
+	ret = ov5640_program_frmival(dev, &def_frmival);
 	if (ret) {
 		return ret;
 	}
