@@ -1,0 +1,27 @@
+/*
+ * SPDX-FileCopyrightText: 2026 Peter Vamos
+ * SPDX-License-Identifier: Apache-2.0
+ */
+
+&i2c0 {
+	emc2101: emc2101@4c {
+		compatible = "microchip,emc2101";
+		reg = <0x4c>;
+		status = "okay";
+
+		emc_sensor: sensor {
+			compatible = "microchip,emc2101-sensor";
+		};
+
+		emc_pwm: pwm {
+			compatible = "microchip,emc2101-pwm";
+			#pwm-cells = <3>;
+		};
+	};
+
+	emc2101_bad: emc2101@4d {
+		compatible = "microchip,emc2101";
+		reg = <0x4d>;
+		status = "okay";
+	};
+};

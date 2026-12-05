@@ -1,0 +1,17 @@
+# Copyright (c) 2026 Peter Vamos
+# SPDX-License-Identifier: Apache-2.0
+
+config PWM_EMC2101
+	bool "Microchip EMC2101 PWM controller"
+	default y
+	depends on DT_HAS_MICROCHIP_EMC2101_PWM_ENABLED
+	select MFD
+	help
+	  Enable PWM control through the Microchip EMC2101.
+
+config PWM_EMC2101_INIT_PRIORITY
+	int "EMC2101 PWM initialization priority"
+	depends on PWM_EMC2101
+	default 85
+	help
+	  Initialization priority after the EMC2101 MFD parent.

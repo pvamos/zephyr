@@ -1,0 +1,10 @@
+# Copyright (c) 2026 Peter Vamos
+# SPDX-License-Identifier: Apache-2.0
+
+config EMC2101_SENSOR
+	bool "Microchip EMC2101 temperature and RPM sensor"
+	default y
+	depends on DT_HAS_MICROCHIP_EMC2101_SENSOR_ENABLED
+	select MFD
+	help
+	  Enable temperature and fan speed measurements from EMC2101.

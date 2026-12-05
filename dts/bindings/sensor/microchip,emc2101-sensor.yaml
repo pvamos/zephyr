@@ -1,0 +1,9 @@
+# SPDX-License-Identifier: Apache-2.0
+
+description: Microchip EMC2101 temperature and fan speed sensor
+
+compatible: "microchip,emc2101-sensor"
+
+include: sensor-device.yaml
+
+on-bus: emc2101

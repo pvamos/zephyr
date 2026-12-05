@@ -1,0 +1,12 @@
+tests:
+  drivers.emc2101:
+    tags:
+      - drivers
+      - sensor
+      - pwm
+      - i2c
+    platform_allow:
+      - native_sim/native
+      - native_sim/native/64
+    integration_platforms:
+      - native_sim/native/64

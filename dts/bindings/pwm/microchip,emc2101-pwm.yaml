@@ -1,0 +1,26 @@
+# SPDX-License-Identifier: Apache-2.0
+
+description: |
+  Microchip EMC2101 single-channel PWM controller.
+
+  The driver uses a 360 kHz base clock and supports even PWM periods
+  from 2 to 62 clock cycles. The pulse width is programmable in
+  individual clock cycles.
+
+  The controller's hardware spin-up and thermal protection functions
+  may temporarily override the programmed duty cycle.
+
+compatible: "microchip,emc2101-pwm"
+
+include: [pwm-controller.yaml, base.yaml]
+
+on-bus: emc2101
+
+properties:
+  "#pwm-cells":
+    const: 3
+
+pwm-cells:
+  - channel
+  - period
+  - flags
