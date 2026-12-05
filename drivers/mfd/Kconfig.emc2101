@@ -1,0 +1,10 @@
+# Copyright (c) 2026 Peter Vamos
+# SPDX-License-Identifier: Apache-2.0
+
+config MFD_EMC2101
+	bool "Microchip EMC2101 temperature and fan controller"
+	default y
+	depends on DT_HAS_MICROCHIP_EMC2101_ENABLED
+	select I2C
+	help
+	  Enable the Microchip EMC2101 multi-function device driver.

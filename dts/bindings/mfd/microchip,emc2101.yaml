@@ -1,0 +1,9 @@
+# SPDX-License-Identifier: Apache-2.0
+
+description: Microchip EMC2101 temperature and fan controller
+
+compatible: "microchip,emc2101"
+
+include: i2c-device.yaml
+
+bus: emc2101
